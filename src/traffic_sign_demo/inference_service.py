@@ -253,6 +253,9 @@ class InferenceService:
         self.image_size = image_size
         self.confidence = confidence
         self.detector = detector
+        self._directml_models = os.environ.get("TRAFFIC_SIGN_DIRECTML_MODELS") if detector == "gtsdb" else None
+        self._openvino_model = self._find_openvino_model() if detector == "gtsdb" and not self._directml_models else None
+        self._directml_device = os.environ.get("TRAFFIC_SIGN_DIRECTML_DEVICE", "")
         self.yolo_model_path = self.project_root / "models" / DETECTOR_FILES[detector]
         self.cnn_model_path = self.project_root / "models" / "model.h5"
         self.mapping_path = self.project_root / "models" / "model.py"
@@ -447,6 +450,18 @@ class InferenceService:
         for directory in temporary_directories:
             directory.cleanup()
 
+    def _find_openvino_model(self) -> Path | None:
+        configured = os.environ.get("TRAFFIC_SIGN_OPENVINO_MODEL")
+        if configured is not None:
+            if not configured.strip() or configured.casefold() == "off":
+                return None
+            path = Path(configured).expanduser()
+            return self.project_root / path
+        candidates = [self.project_root / "models/openvino/yolo.onnx"]
+        if local := os.environ.get("LOCALAPPDATA"):
+            candidates.append(Path(local) / "TrafficSignDemo/openvino/yolo.onnx")
+        return next((path for path in candidates if path.is_file()), None)
+
     def _start_worker(
         self, worker_name: str, arguments: list[str], working_directory: Path
     ) -> _JsonLineWorker:
@@ -493,7 +508,11 @@ class InferenceService:
     def _python_for_worker(self, worker_name: str) -> str:
         override_name = f"TRAFFIC_SIGN_{worker_name.upper()}_PYTHON"
         override = os.environ.get(override_name)
-        modules = WORKER_MODULES[worker_name]
+        modules = ("numpy", "cv2", "onnxruntime") if self._directml_models else WORKER_MODULES[worker_name]
+        if worker_name == "yolo" and self._openvino_model:
+            modules = ("numpy", "cv2", "openvino")
+            override_name = "TRAFFIC_SIGN_OPENVINO_PYTHON"
+            override = os.environ.get(override_name) or override
         if override is not None:
             candidates = [Path(os.path.expandvars(override)).expanduser()]
         else:
@@ -518,6 +537,10 @@ class InferenceService:
         executable = Path("Scripts/python.exe") if os.name == "nt" else Path("bin/python")
         candidates = [self.project_root / f".venv-{worker_name}" / executable]
         if worker_name == "yolo":
+            if self._openvino_model:
+                candidates.insert(0, self.project_root / ".venv-openvino" / executable)
+                if local := os.environ.get("LOCALAPPDATA"):
+                    candidates.append(Path(local) / "TrafficSignDemo/openvino/worker" / executable)
             sibling = self.project_root.parent / (self.project_root.name + ".venv-yolo")
             return candidates + [sibling / executable]
 
@@ -613,7 +636,27 @@ class InferenceService:
                 str(self.mapping_path),
             ]
         try:
-            client = self._worker_factory(worker_name, arguments, self.project_root)
+            if self._directml_models:
+                if not self._directml_device.isascii() or not self._directml_device.isdecimal():
+                    raise InferenceServiceError("Set TRAFFIC_SIGN_DIRECTML_DEVICE to the DXGI adapter index.")
+                folder = Path(self._directml_models).expanduser()
+                if not folder.is_absolute():
+                    folder = self.project_root / folder
+                arguments.extend(("--onnx", str(folder / f"{worker_name}.onnx"),
+                                  "--directml-device", self._directml_device))
+            if worker_name == "yolo" and self._openvino_model:
+                try:
+                    client = self._worker_factory(
+                        worker_name, [*arguments, "--openvino", str(self._openvino_model)], self.project_root,
+                    )
+                except InferenceServiceError as exc:
+                    if self._closed.is_set():
+                        raise
+                    logger.warning("OpenVINO startup failed; falling back to PyTorch: %s", exc)
+                    self._openvino_model = None
+                    client = self._worker_factory(worker_name, arguments, self.project_root)
+            else:
+                client = self._worker_factory(worker_name, arguments, self.project_root)
         except Exception as exc:
             self._set_worker_error(worker_name, str(exc))
             raise

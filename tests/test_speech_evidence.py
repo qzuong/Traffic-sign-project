@@ -35,3 +35,10 @@ class SpeechEvidenceTests(unittest.TestCase):
     def test_blue_cannot_enable_unvalidated_roundabout_speech(self):
         crop = np.full((30, 30, 3), (220, 90, 25), dtype=np.uint8)
         self.assertEqual(self.check(crop, 40), "roundabout_voice_unverified")
+
+    def test_straight_speech_requires_stem_below_the_arrowhead(self):
+        crop = np.full((30, 30, 3), (220, 90, 25), dtype=np.uint8)
+        crop[6:12, 11:19] = 230  # White markings without a lower stem.
+        self.assertEqual(self.check(crop, 35), "straight_arrow_stem_unverified")
+        crop[12:23, 14:16] = 230
+        self.assertIsNone(self.check(crop, 35))

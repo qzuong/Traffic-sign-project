@@ -190,6 +190,24 @@ class VisionPreprocessingTests(unittest.TestCase):
 
 
 class InferenceServiceTests(unittest.TestCase):
+    def test_failed_openvino_worker_restarts_as_pytorch(self) -> None:
+        def start(kind, arguments, root):
+            if "--openvino" in arguments:
+                raise InferenceServiceError("OpenVINO cannot load the model")
+            return FakeWorker(kind, no_detections=True)
+
+        with patch.dict(os.environ, {
+            "TRAFFIC_SIGN_OPENVINO_MODEL": "models/openvino/yolo.onnx",
+            "TRAFFIC_SIGN_DIRECTML_MODELS": "",
+        }):
+            factory = Mock(side_effect=start)
+            service = InferenceService(project_root=PROJECT_ROOT, detector="gtsdb", worker_factory=factory)
+            self.addCleanup(service.close)
+            service._get_client("yolo")
+            self.assertIn("--openvino", factory.call_args_list[0].args[1])
+            self.assertNotIn("--openvino", factory.call_args_list[1].args[1])
+            self.assertIsNone(service._openvino_model)
+
     def test_cnn_resolution_skips_a_python_without_tensorflow(self) -> None:
         service = InferenceService(project_root=PROJECT_ROOT)
         self.addCleanup(service.close)

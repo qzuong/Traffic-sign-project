@@ -196,6 +196,37 @@ class RecognitionHistoryStore:
         detection_index: int,
         thumbnail: bytes | None = None,
     ) -> bool:
+        return self.record_frame(
+            session_id, frame_id, timestamp_ms, [(detection, track_id, detection_index, thumbnail)]
+        ) == 1
+
+    def record_frame(
+        self,
+        session_id: str,
+        frame_id: int,
+        timestamp_ms: float,
+        detections: list[tuple[ClassifiedDetection, int | None, int, bytes | None]],
+    ) -> int:
+        if not detections:
+            return 0
+        with self._connection() as connection:
+            return sum(
+                self._record_detection(connection, session_id, detection, frame_id, timestamp_ms,
+                                       track_id, detection_index, thumbnail)
+                for detection, track_id, detection_index, thumbnail in detections
+            )
+
+    @staticmethod
+    def _record_detection(
+        connection: sqlite3.Connection,
+        session_id: str,
+        detection: ClassifiedDetection,
+        frame_id: int,
+        timestamp_ms: float,
+        track_id: int | None,
+        detection_index: int,
+        thumbnail: bytes | None,
+    ) -> bool:
         if frame_id < 0 or detection.cnn_class_id not in VIETNAMESE_CLASSES:
             return False
         values = (
@@ -215,85 +246,84 @@ class RecognitionHistoryStore:
             if track_id is not None
             else f"frame:{frame_id}:detection:{detection_index}"
         )
-        with self._connection() as connection:
-            existing = connection.execute(
-                "SELECT * FROM detections WHERE session_id = ? AND track_key = ?",
-                (session_id, track_key),
-            ).fetchone()
-            if existing is None:
-                connection.execute(
-                    """INSERT INTO detections (
-                        session_id, track_key, track_id, class_id, class_name_vi,
-                        yolo_class_id, yolo_class_name, yolo_confidence, cnn_confidence,
-                        first_frame_index, last_frame_index, representative_frame_index,
-                        first_seen_timestamp_ms, last_seen_timestamp_ms, timestamp_ms,
-                        bbox_json, thumbnail
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        session_id,
-                        track_key,
-                        track_id,
-                        detection.cnn_class_id,
-                        VIETNAMESE_CLASSES[detection.cnn_class_id],
-                        detection.yolo_class_id,
-                        detection.yolo_class_name,
-                        detection.yolo_confidence,
-                        detection.cnn_score,
-                        frame_id,
-                        frame_id,
-                        frame_id,
-                        timestamp_ms,
-                        timestamp_ms,
-                        timestamp_ms,
-                        json.dumps(detection.bbox),
-                        thumbnail,
-                    ),
-                )
-                return True
-
-            use_as_representative = detection.cnn_score >= (
-                existing["cnn_confidence"] if existing["cnn_confidence"] is not None else -1
-            )
+        existing = connection.execute(
+            "SELECT * FROM detections WHERE session_id = ? AND track_key = ?",
+            (session_id, track_key),
+        ).fetchone()
+        if existing is None:
             connection.execute(
-                """UPDATE detections SET
-                    class_id = ?, class_name_vi = ?, yolo_class_id = ?,
-                    yolo_class_name = ?, yolo_confidence = ?, cnn_confidence = ?,
-                    first_frame_index = MIN(first_frame_index, ?),
-                    last_frame_index = MAX(last_frame_index, ?),
-                    first_seen_timestamp_ms = MIN(first_seen_timestamp_ms, ?),
-                    last_seen_timestamp_ms = MAX(last_seen_timestamp_ms, ?),
-                    representative_frame_index = CASE WHEN ? THEN ? ELSE representative_frame_index END,
-                    timestamp_ms = CASE WHEN ? THEN ? ELSE timestamp_ms END,
-                    bbox_json = CASE WHEN ? THEN ? ELSE bbox_json END,
-                    thumbnail = CASE WHEN ? THEN ? ELSE thumbnail END
-                   WHERE entry_id = ?""",
+                """INSERT INTO detections (
+                    session_id, track_key, track_id, class_id, class_name_vi,
+                    yolo_class_id, yolo_class_name, yolo_confidence, cnn_confidence,
+                    first_frame_index, last_frame_index, representative_frame_index,
+                    first_seen_timestamp_ms, last_seen_timestamp_ms, timestamp_ms,
+                    bbox_json, thumbnail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
-                    detection.cnn_class_id if use_as_representative else existing["class_id"],
-                    VIETNAMESE_CLASSES[detection.cnn_class_id]
-                    if use_as_representative else existing["class_name_vi"],
-                    detection.yolo_class_id
-                    if use_as_representative else existing["yolo_class_id"],
-                    detection.yolo_class_name
-                    if use_as_representative else existing["yolo_class_name"],
-                    detection.yolo_confidence
-                    if use_as_representative else existing["yolo_confidence"],
-                    detection.cnn_score
-                    if use_as_representative else existing["cnn_confidence"],
+                    session_id,
+                    track_key,
+                    track_id,
+                    detection.cnn_class_id,
+                    VIETNAMESE_CLASSES[detection.cnn_class_id],
+                    detection.yolo_class_id,
+                    detection.yolo_class_name,
+                    detection.yolo_confidence,
+                    detection.cnn_score,
+                    frame_id,
                     frame_id,
                     frame_id,
                     timestamp_ms,
                     timestamp_ms,
-                    use_as_representative,
-                    frame_id,
-                    use_as_representative,
                     timestamp_ms,
-                    use_as_representative,
                     json.dumps(detection.bbox),
-                    use_as_representative,
                     thumbnail,
-                    existing["entry_id"],
                 ),
             )
+            return True
+
+        use_as_representative = detection.cnn_score >= (
+            existing["cnn_confidence"] if existing["cnn_confidence"] is not None else -1
+        )
+        connection.execute(
+            """UPDATE detections SET
+                class_id = ?, class_name_vi = ?, yolo_class_id = ?,
+                yolo_class_name = ?, yolo_confidence = ?, cnn_confidence = ?,
+                first_frame_index = MIN(first_frame_index, ?),
+                last_frame_index = MAX(last_frame_index, ?),
+                first_seen_timestamp_ms = MIN(first_seen_timestamp_ms, ?),
+                last_seen_timestamp_ms = MAX(last_seen_timestamp_ms, ?),
+                representative_frame_index = CASE WHEN ? THEN ? ELSE representative_frame_index END,
+                timestamp_ms = CASE WHEN ? THEN ? ELSE timestamp_ms END,
+                bbox_json = CASE WHEN ? THEN ? ELSE bbox_json END,
+                thumbnail = CASE WHEN ? THEN ? ELSE thumbnail END
+               WHERE entry_id = ?""",
+            (
+                detection.cnn_class_id if use_as_representative else existing["class_id"],
+                VIETNAMESE_CLASSES[detection.cnn_class_id]
+                if use_as_representative else existing["class_name_vi"],
+                detection.yolo_class_id
+                if use_as_representative else existing["yolo_class_id"],
+                detection.yolo_class_name
+                if use_as_representative else existing["yolo_class_name"],
+                detection.yolo_confidence
+                if use_as_representative else existing["yolo_confidence"],
+                detection.cnn_score
+                if use_as_representative else existing["cnn_confidence"],
+                frame_id,
+                frame_id,
+                timestamp_ms,
+                timestamp_ms,
+                use_as_representative,
+                frame_id,
+                use_as_representative,
+                timestamp_ms,
+                use_as_representative,
+                json.dumps(detection.bbox),
+                use_as_representative,
+                thumbnail,
+                existing["entry_id"],
+            ),
+        )
         return True
 
     @staticmethod

@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import json
+from pathlib import Path
 import sys
 import time
 
@@ -21,25 +22,46 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True)
     parser.add_argument("--mapping", required=True)
+    parser.add_argument("--onnx", type=Path)
+    parser.add_argument("--directml-device", type=int)
     args = parser.parse_args()
     print(f"CNN worker sys.executable: {sys.executable}", file=sys.stderr, flush=True)
 
     try:
         mapping = load_class_mapping(args.mapping)
-        with contextlib.redirect_stdout(sys.stderr):
-            import tensorflow as tf
+        if args.onnx:
+            from .onnx_backend import directml_session
 
-            tf.config.threading.set_intra_op_parallelism_threads(2)
-            tf.config.threading.set_inter_op_parallelism_threads(1)
-            model = tf.keras.models.load_model(args.model, compile=False)
-            if tuple(model.input_shape[1:]) != (30, 30, 3):
-                raise RuntimeError(f"Unexpected CNN input shape: {model.input_shape}.")
-            output_count = int(model.output_shape[-1])
-            if output_count != len(mapping):
-                raise RuntimeError(
-                    f"CNN output has {output_count} classes but mapping has {len(mapping)}."
-                )
-            model(np.zeros((1, 30, 30, 3), dtype=np.float32), training=False)
+            session = directml_session(args.onnx, args.directml_device)
+            input_shape = (None, *session.get_inputs()[0].shape[1:])
+            output_shape = (None, *session.get_outputs()[0].shape[1:])
+
+            def predict(batch):
+                return session.run(None, {"crops": batch})[0]
+        else:
+            with contextlib.redirect_stdout(sys.stderr):
+                import tensorflow as tf
+
+                tf.config.threading.set_intra_op_parallelism_threads(2)
+                tf.config.threading.set_inter_op_parallelism_threads(1)
+                model = tf.keras.models.load_model(args.model, compile=False)
+            input_shape, output_shape = model.input_shape, model.output_shape
+
+            @tf.function(input_signature=[tf.TensorSpec((None, 30, 30, 3), tf.float32)])
+            def classify(batch):
+                return model(batch, training=False)
+
+            def predict(batch):
+                return classify(batch).numpy()
+
+        if tuple(input_shape[1:]) != (30, 30, 3):
+            raise RuntimeError(f"Unexpected CNN input shape: {input_shape}.")
+        output_count = int(output_shape[-1])
+        if output_count != len(mapping):
+            raise RuntimeError(f"CNN output has {output_count} classes but mapping has {len(mapping)}.")
+        with contextlib.redirect_stdout(sys.stderr):
+            if predict(np.zeros((1, 30, 30, 3), dtype=np.float32)).shape != (1, output_count):
+                raise RuntimeError("CNN warm-up returned an invalid shape.")
     except Exception as exc:
         _write_message({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
         return
@@ -48,8 +70,9 @@ def main() -> None:
         {
             "type": "ready",
             "python": sys.executable,
-            "input_shape": list(model.input_shape),
-            "output_shape": list(model.output_shape),
+            "input_shape": list(input_shape),
+            "output_shape": list(output_shape),
+            "backend": "directml" if args.onnx else "tensorflow",
         }
     )
 
@@ -76,7 +99,7 @@ def main() -> None:
                 batch = np.stack(tensors)
                 predict_started = time.perf_counter()
                 with contextlib.redirect_stdout(sys.stderr):
-                    predictions = model(batch, training=False).numpy()
+                    predictions = predict(batch)
                 predict_ms = (time.perf_counter() - predict_started) * 1000
                 if predictions.shape != (len(tensors), output_count):
                     raise RuntimeError(

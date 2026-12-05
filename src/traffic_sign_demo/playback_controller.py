@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import Enum
 import logging
 from pathlib import Path
+from time import perf_counter
 from typing import Callable, Protocol
 
 import numpy as np
@@ -62,6 +63,7 @@ class VideoReaderPort(Protocol):
 
 
 ReaderFactory = Callable[[Path], VideoReaderPort]
+FramePreparation = Callable[[np.ndarray], object]
 
 
 class PlaybackController:
@@ -78,7 +80,9 @@ class PlaybackController:
         self._duration: float | None = None
         self._event_listeners: list[PlaybackEventListener] = []
         self._decode_pool: ThreadPoolExecutor | None = None
-        self._decode: Future[np.ndarray | None] | None = None
+        self._decode: Future[tuple[np.ndarray | None, float, object | None]] | None = None
+        self.decode_elapsed_ms = 0.0
+        self.prepared_frame: object | None = None
 
     @property
     def state(self) -> PlaybackState:
@@ -105,6 +109,14 @@ class PlaybackController:
     @property
     def duration(self) -> float | None:
         return self._duration
+
+    @property
+    def timestamp_ms(self) -> float | None:
+        return getattr(self._reader, "timestamp_ms", None)
+
+    @property
+    def prefetched_ready(self) -> bool:
+        return self._decode is not None and self._decode.done()
 
     def add_event_listener(self, listener: PlaybackEventListener) -> None:
         self._event_listeners.append(listener)
@@ -160,24 +172,37 @@ class PlaybackController:
         self._frame_index += 1
         return frame
 
-    def poll_sequential_frame(self) -> tuple[bool, np.ndarray | None]:
+    def poll_sequential_frame(self, prepare: FramePreparation | None = None) -> tuple[bool, np.ndarray | None]:
         """Decode one frame off the UI thread, then adopt it on the UI thread."""
-        if self._state is not PlaybackState.PLAYING or self._reader is None:
-            raise PlaybackStateError("Video can only advance while playing.")
-        if self._decode is None:
-            if self._decode_pool is None:
-                self._decode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-decode")
-            self._decode = self._decode_pool.submit(self._reader.read)
+        self.prefetch_sequential_frame(prepare)
         if not self._decode.done():
             return False, None
         decode, self._decode = self._decode, None
-        frame = decode.result()
+        frame, self.decode_elapsed_ms, self.prepared_frame = decode.result()
         if frame is None:
             self._release_reader()
             self._state = PlaybackState.COMPLETED
         else:
             self._frame_index += 1
         return True, frame
+
+    def prefetch_sequential_frame(self, prepare: FramePreparation | None = None) -> None:
+        """Start reading ahead, leaving frame adoption to the playback clock."""
+        if self._state is not PlaybackState.PLAYING or self._reader is None:
+            raise PlaybackStateError("Video can only advance while playing.")
+        if self._decode is None:
+            if self._decode_pool is None:
+                self._decode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-decode")
+            self._decode = self._decode_pool.submit(self._timed_read, self._reader, prepare)
+
+    @staticmethod
+    def _timed_read(
+        reader: VideoReaderPort, prepare: FramePreparation | None
+    ) -> tuple[np.ndarray | None, float, object | None]:
+        started = perf_counter()
+        frame = reader.read()
+        elapsed_ms = (perf_counter() - started) * 1000
+        return frame, elapsed_ms, prepare(frame) if frame is not None and prepare is not None else None
 
     def close(self) -> None:
         self.stop()
@@ -297,6 +322,7 @@ class PlaybackController:
         self._duration = None
 
     def _release_reader(self) -> None:
+        self.prepared_frame = None
         if self._reader is not None:
             reader, decode = self._reader, self._decode
             self._reader = None
@@ -307,9 +333,9 @@ class PlaybackController:
             frame_index = self._frame_index
             path = self._path
 
-            def close_after_decode(future: Future[np.ndarray | None]) -> None:
+            def close_after_decode(future: Future[tuple[np.ndarray | None, float, object | None]]) -> None:
                 try:
-                    if future.result() is not None:
+                    if future.result()[0] is not None:
                         logger.info("Decoded frame %s from %s cancelled by playback change.", frame_index, path)
                 except Exception:
                     logger.exception("Cancelled decode failed for frame %s.", frame_index)

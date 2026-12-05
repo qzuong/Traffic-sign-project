@@ -464,7 +464,8 @@ class DesktopVideoPlayerTests(unittest.TestCase):
             player = object.__new__(DesktopVideoPlayer)
             player._history_store = RecognitionHistoryStore(root / "history")
             player._history_session_id = None
-            player._history_photos = []
+            player._history_photos = {}
+            player._history_list_session_id = None
             player.history_session_picker = Mock()
             player.history_tree = Mock()
             player.history_tree.get_children.return_value = ()

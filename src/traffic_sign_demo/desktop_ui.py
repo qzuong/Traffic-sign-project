@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
@@ -54,12 +55,15 @@ class FrameDisplayError(Exception):
 
 class DesktopVideoPlayer:
     MAX_DISPLAY_SIZE = (960, 540)
+    REALTIME_DISPLAY_SIZE = (480, 270)
     SIMULATION_SIGN_IMAGE_SIZE = (80, 80)
     DEBUG_METRIC_INTERVAL_SECONDS = 5.0
     vehicle_simulation: SimulationPanel | None = None
     _full: FullAnalysis | None = None
     _full_mode = False
     _compact_video = False
+    _realtime_enabled = False
+    _realtime = False
     _history_reviewing = False
     UI_COLORS = {
         "window": "#F3F6FA",
@@ -101,6 +105,20 @@ class DesktopVideoPlayer:
         if display_buffer_ms > max_overlay_age_ms:
             raise ValueError("Display buffer cannot exceed the maximum overlay age.")
         self.root = root
+        self._realtime_enabled = True
+        self._rt_pending: DisplayFrame | None = None
+        self._rt_decoded: DisplayFrame | None = None
+        self._rt_latest: InferenceResult | None = None
+        self._rt_counts: Counter[str] = Counter()
+        self._rt_render_ms = 0.0
+        self._rt_position_update_at = 0.0
+        self._rt_metrics_update_at = 0.0
+        self._rt_preview: tuple[np.ndarray, Image.Image] | None = None
+        self._history_executor: ThreadPoolExecutor | None = None
+        self._history_write: tuple[str, int, Future[int]] | None = None
+        self._rt_media_ms: float | None = None
+        self._rt_wall: float | None = None
+        self._rt_last_pts: float | None = None
         self.controller = controller or PlaybackController()
         self.max_overlay_age_ms = max_overlay_age_ms
         self.display_buffer_ms = display_buffer_ms
@@ -124,7 +142,6 @@ class DesktopVideoPlayer:
         self._history_review_session_id: str | None = None
         self._history_sessions: tuple[RecognitionHistorySession, ...] = ()
         self._history_entries: tuple[RecognitionHistoryEntry, ...] = ()
-        self._history_record_keys: set[str] = set()
         self._history_frames: dict[int, DisplayFrame] = {}
         self._history_reviewing = False
         self._history_overlay = False
@@ -336,7 +353,7 @@ class DesktopVideoPlayer:
             events_panel.bind("<Configure>", self._resize_simulation_text)
 
         self._history_list_session_id: str | None = None
-        self._history_photos: list[ImageTk.PhotoImage] = []
+        self._history_photos: dict[int, ImageTk.PhotoImage] = {}
         self._next_history_refresh = 0.0
         if self._compact_video:
             signs = ttk.Frame(sidebar, style="EventCard.TFrame", padding=10)
@@ -345,6 +362,10 @@ class DesktopVideoPlayer:
             ttk.Label(signs, text="Current Detections", style="EventSign.TLabel").grid(sticky="w")
             self.current_empty = ttk.Label(signs, text="No traffic signs detected", style="EventField.TLabel")
             self.current_empty.grid(row=1, column=0, sticky="w", pady=(6, 0))
+            self.result_origin = tk.StringVar(value="")
+            self.result_origin_label = ttk.Label(signs, textvariable=self.result_origin,
+                                                style="EventField.TLabel", wraplength=190)
+            self.result_origin_label.grid(row=3, column=0, sticky="w")
             self._current_sign_classes: tuple[int, ...] = ()
             self.current_signs = self._scrolling_sign_list(signs, 2, height=3)
             self.current_signs.master.grid_remove()
@@ -462,11 +483,15 @@ class DesktopVideoPlayer:
         )
         if debug_seek:
             self.status_label.grid(row=3, column=0, sticky="ew")
-        self.full_analysis_var = tk.BooleanVar(value=True)
+        self.full_analysis_var = tk.BooleanVar(value=False)
+        self.mode_button = ttk.Checkbutton(video_column, text="Full Analysis", variable=self.full_analysis_var)
+        self.mode_button.grid(row=5, column=0, sticky="w")
         self.analysis_progress = tk.StringVar(value="")
-        if debug_seek:
-            ttk.Label(video_column, textvariable=self.analysis_progress, style="Status.TLabel",
-                      wraplength=540).grid(row=4, column=0, sticky="w")
+        self.analysis_progress_label = ttk.Label(
+            video_column, textvariable=self.analysis_progress, style="Status.TLabel", wraplength=540,
+        )
+        self.analysis_progress_label.grid(row=4, column=0, sticky="w")
+        self.analysis_progress_label.grid_remove()
         self._refresh_history_sessions()
         self._refresh_controls()
         self._schedule_ai_poll()
@@ -690,22 +715,40 @@ class DesktopVideoPlayer:
 
     def _show_history_entries(self, session_id: str) -> None:
         try:
-            self._history_entries = self._history_store.list_entries(session_id)
+            entries = self._history_store.list_entries(session_id)
         except (OSError, sqlite3.Error):
             logger.exception("Could not read recognition entries for %s.", session_id)
             self.history_status_var.set("Could not load recognition history")
             return
+        same_session = session_id == self._history_list_session_id
+        previous = self._history_entries if same_session else ()
+        if not same_session:
+            self.history_tree.delete(*self.history_tree.get_children())
+            self._history_photos.clear()
+            self._history_selected_index = None
+            self._history_overlay = False
+            self.history_overlay_button.configure(text="Detection Overlay")
+        self._history_entries = entries
         self._history_list_session_id = session_id
-        self.history_tree.delete(*self.history_tree.get_children())
-        self._history_photos.clear()
-        self._history_selected_index = None
-        self._history_overlay = False
-        self.history_overlay_button.configure(text="Detection Overlay")
-        for entry in self._history_entries:
+        previous_by_id = {entry.entry_id: entry for entry in previous}
+        reordered = tuple(entry.entry_id for entry in entries[:len(previous)]) != tuple(previous_by_id)
+        selected = previous[self._history_selected_index].entry_id if (
+            self._history_selected_index is not None and self._history_selected_index < len(previous)
+        ) else None
+        for position, entry in enumerate(entries):
+            prior = previous_by_id.get(entry.entry_id)
+            iid = str(entry.entry_id)
+            if entry.entry_id == selected:
+                self._history_selected_index = position
+            if reordered and prior is not None and self.history_tree.index(iid) != position:
+                self.history_tree.move(iid, "", position)
+            if prior is not None and prior.timestamp_ms == entry.timestamp_ms and prior.thumbnail == entry.thumbnail:
+                continue
             seconds = int(entry.timestamp_ms / 1000)
             minutes, seconds = divmod(seconds, 60)
             timestamp = f"{minutes:02d}:{seconds:02d}.{int(entry.timestamp_ms % 1000 / 100)}"
-            options = {}
+            options = {"image": "", "text": f"{timestamp}  {entry.class_name_vi}"}
+            self._history_photos.pop(entry.entry_id, None)
             if entry.thumbnail:
                 try:
                     with Image.open(BytesIO(entry.thumbnail)) as thumbnail:
@@ -713,12 +756,15 @@ class DesktopVideoPlayer:
                 except (OSError, ValueError, tk.TclError):
                     logger.warning("Could not display a saved recognition thumbnail.")
                 else:
-                    self._history_photos.append(photo)
+                    self._history_photos[entry.entry_id] = photo
                     options["image"] = photo
-            self.history_tree.insert("", tk.END, iid=str(entry.entry_id),
-                                     text=f"{timestamp}  {entry.class_name_vi}", **options)
+            if prior is None:
+                self.history_tree.insert("", position, iid=iid, **options)
+            else:
+                self.history_tree.item(iid, **options)
         self.history_status_var.set("" if self._history_entries else "No detections saved in this session")
-        self._refresh_controls()
+        if not same_session:
+            self._refresh_controls()
 
     def _start_history_session(self, path: Path) -> None:
         try:
@@ -736,7 +782,6 @@ class DesktopVideoPlayer:
         self._history_session_id = session.session_id
         self._history_review_session_id = None
         self._history_reviewing = False
-        self._history_record_keys.clear()
         self._history_recorded_frame_ids.clear()
         self._history_frames.clear()
         self._history_tracker.reset()
@@ -788,6 +833,8 @@ class DesktopVideoPlayer:
         self._cancel_scheduled_frame()
         self._alerts.suspend()
         self._finish_full_segment("history_review")
+        if self._realtime:
+            self._invalidate_ai("history review")
         self._full_mode = False
         current_path = self.controller.path
         same_loaded_video = (
@@ -887,6 +934,7 @@ class DesktopVideoPlayer:
         )
         self._history_review_snapshot = snapshot
         if self._compact_video:
+            self.result_origin.set("")
             self._show_current_signs((entry.class_id,) if entry is not None else ())
         self._displayed_session_id = snapshot.session_id
         self._displayed_frame_id = snapshot.frame_id
@@ -960,6 +1008,10 @@ class DesktopVideoPlayer:
             self.vehicle_simulation.live.pause()
             self.vehicle_simulation.refresh()
         self._alerts.suspend()
+        if self._realtime:
+            self._rt_wall = None
+            self._set_status("Paused.")
+            return
         if self._full_mode:
             self._set_status("Paused.")
             return
@@ -1005,9 +1057,15 @@ class DesktopVideoPlayer:
             self._start_history_session(self.controller.path)
             self._invalidate_ai("resume", preserve_alerts=True)
             self._simulation.begin(self.inference.session_id)
-            self._full_mode = True
+            self._full_mode = self.full_analysis_var.get()
+            self._realtime = not self._full_mode
             self._frame_interval = 1.0 / self.controller.fps
             self._next_frame_time = time.perf_counter()
+            if self._realtime:
+                self._start_realtime_clock()
+                self._set_status("Playing.")
+                self._schedule_next_frame()
+                return
             try:
                 self._full = FullAnalysis(self._analysis_directory, self.controller.path.name,
                                           self.controller.frame_index)
@@ -1016,6 +1074,13 @@ class DesktopVideoPlayer:
                 return
         if self._full_mode:
             self._set_status("Playing.")
+            return
+        if self._realtime:
+            if self.vehicle_simulation is not None:
+                self.vehicle_simulation.live.resume()
+            self._start_realtime_clock()
+            self._set_status("Playing.")
+            self._schedule_next_frame()
             return
         snapshot = self._current_snapshot()
         if self.vehicle_simulation is not None:
@@ -1075,7 +1140,8 @@ class DesktopVideoPlayer:
 
         if self._history_reviewing:
             self._history_reviewing = False
-            self._full_mode = True
+            self._full_mode = self.full_analysis_var.get()
+            self._realtime = not self._full_mode
             self._frame_interval = 1.0 / self.controller.fps
         try:
             frame = self.controller.seek(requested_index)
@@ -1095,6 +1161,12 @@ class DesktopVideoPlayer:
         actual_index = self.controller.frame_index - 1
         self.seek_var.set(actual_index)
         self._source_eof = False
+        if self._realtime:
+            self._present_realtime(self._realtime_snapshot(frame, actual_index))
+            self._start_realtime_clock()
+            self._set_status("Playing." if self.controller.state is PlaybackState.PLAYING else "Paused.")
+            self._schedule_next_frame()
+            return
         if self._full_mode:
             self._clear_frame()
             self._start_full_segment(frame, actual_index)
@@ -1166,6 +1238,12 @@ class DesktopVideoPlayer:
                 logger.info("Inference interrupted by tab switch for frame %s; retained for Resume.",
                             self._full.frame.frame_id)
         self.inference.invalidate("video tab hidden")
+        if self._realtime:
+            if self._rt_pending is not None:
+                self._rt_counts["cancelled"] += 1
+                self._rt_pending = None
+            self._rt_latest = None
+            self._show_realtime_detections()
         self._simulation.rebind(self.inference.session_id)
 
     def activate_mode(self) -> None:
@@ -1179,6 +1257,11 @@ class DesktopVideoPlayer:
         self._cancel_scheduled_frame()
         self._cancel_ai_poll()
         self.controller.close()
+        self._complete_history_write(wait=True)
+        if self._history_executor is not None:
+            self._history_executor.shutdown()
+        if self._realtime:
+            self._finish_realtime("close")
         self._finish_full_segment("close")
         self._simulation_publisher.close()
         self._alerts.close()
@@ -1206,11 +1289,14 @@ class DesktopVideoPlayer:
         if self._after_id is not None or self._waiting_for_workers or not (is_playing or draining):
             return
         delay = max(0.0, self._next_frame_time - time.perf_counter())
-        delay_ms = max(1, round(delay * 1000))
+        delay_ms = max(0 if self._realtime else 1, round(delay * 1000))
         self._after_id = self.root.after(delay_ms, self._advance_frame)
 
     def _advance_frame(self) -> None:
         self._after_id = None
+        if self._realtime:
+            self._advance_realtime()
+            return
         if self.controller.state is not PlaybackState.PLAYING:
             if self._source_eof:
                 self._display_next_buffered_frame()
@@ -1258,6 +1344,169 @@ class DesktopVideoPlayer:
         self._clock_frame = self.controller.frame_index - 1
         self._next_frame_time = self._clock_started + self._frame_interval
 
+    def _start_realtime_clock(self) -> None:
+        self._rt_wall = time.perf_counter()
+        self._rt_media_ms = self._displayed_timestamp_ms or 0.0
+        self._next_frame_time = self._rt_wall
+
+    def _realtime_snapshot(self, image: np.ndarray, frame_id: int) -> DisplayFrame:
+        timestamp = self.controller.timestamp_ms
+        nominal = frame_id / self.controller.fps * 1000
+        if timestamp is None or (frame_id > 0 and timestamp <= 0) or (
+            self._rt_last_pts is not None and timestamp <= self._rt_last_pts
+        ):
+            self._rt_counts["timestamp_fallback"] += 1
+            timestamp = nominal if self._rt_last_pts is None else max(
+                nominal, self._rt_last_pts + 1000 / self.controller.fps
+            )
+        self._rt_last_pts = timestamp
+        self._rt_counts["decoded"] += 1
+        height, width = image.shape[:2]
+        return DisplayFrame(self.inference.session_id, frame_id, timestamp, width, height, image)
+
+    def _advance_realtime(self) -> None:
+        if self.controller.state is not PlaybackState.PLAYING:
+            return
+        try:
+            if self._rt_decoded is None:
+                ready, image = self.controller.poll_sequential_frame(self._realtime_preparation())
+                if ready and image is None:
+                    self._source_eof = True
+                    self._set_status("Video playback completed.")
+                    self._update_position()
+                    if self._rt_pending is None:
+                        self._finish_realtime("eof")
+                    return
+                if ready:
+                    self._rt_counts["decode_ms"] += self.controller.decode_elapsed_ms
+                    self._rt_decoded = self._realtime_snapshot(image, self.controller.frame_index - 1)
+                    self._rt_preview = self.controller.prepared_frame
+                    # Decode the following frame while this one waits for its PTS.
+                    self.controller.prefetch_sequential_frame(self._realtime_preparation())
+            now = time.perf_counter()
+            self._next_frame_time = now + 0.002
+            if self._rt_decoded is not None:
+                deadline = self._rt_wall + (self._rt_decoded.timestamp_ms - self._rt_media_ms) / 1000
+                if deadline <= now:
+                    frame, self._rt_decoded = self._rt_decoded, None
+                    last_frame = frame.frame_id == (self.controller.frame_count or 0) - 1
+                    displayed_at = self._displayed_timestamp_ms or 0.0
+                    if (not last_frame and self.controller.prefetched_ready
+                            and now - deadline > 3 * self._frame_interval
+                            and frame.timestamp_ms - displayed_at < 100):
+                        # Drop an overdue presentation only when its successor is already decoded.
+                        self._rt_counts["viewport_skipped"] += 1
+                        self._sample_realtime(frame)
+                    else:
+                        self._present_realtime(frame)
+                    # Adopt the prefetched frame on the next Tk turn. Only wait
+                    # when it is still decoding or its presentation time is ahead.
+                    self._next_frame_time = now
+                    self._rt_preview = None
+                else:
+                    self._next_frame_time = deadline
+        except (FrameDisplayError, VideoReaderError, cv2.error) as exc:
+            logger.exception("Real-time playback failed.")
+            self.controller.stop()
+            self._set_status(str(exc))
+            messagebox.showerror("Video playback error", str(exc), parent=self.root)
+            return
+        self._schedule_next_frame()
+
+    def _realtime_preparation(self):
+        max_width, max_height = self.REALTIME_DISPLAY_SIZE
+        viewport_width = self.video_card.winfo_width() - 18
+        viewport_height = self.video_card.winfo_height() - 18
+        if viewport_width > 0 and viewport_height > 0:
+            max_width = min(viewport_width, max_width)
+            max_height = min(viewport_height, max_height)
+
+        def prepare(image):
+            small = self._resize_for_display(image, (max_width, max_height))
+            return small, Image.fromarray(cv2.cvtColor(small, cv2.COLOR_BGR2RGB))
+
+        return prepare
+
+    def _present_realtime(self, frame: DisplayFrame) -> None:
+        self._sample_realtime(frame)
+        started = time.perf_counter()
+        small, preview = self._rt_preview or self._realtime_preparation()(frame.image)
+        snapshot = replace(frame, session_id=self.inference.session_id,
+                           image=small)
+        self._display_frame(snapshot, preview=preview)
+        self._rt_counts["displayed"] += 1
+        self._rt_render_ms += (time.perf_counter() - started) * 1000
+        self._show_realtime_detections()
+
+    def _sample_realtime(self, frame: DisplayFrame) -> None:
+        if self._rt_pending is None and self._workers_finished_loading() and self.inference.submit(
+            frame.image, frame.frame_id, frame.timestamp_ms, copy_frame=False, replace_pending=False,
+        ):
+            self._rt_pending = replace(frame, session_id=self.inference.session_id)
+            self._rt_counts["submitted"] += 1
+        else:
+            self._rt_counts["not_sampled"] += 1
+
+    def _handle_realtime_result(self, result: InferenceResult) -> None:
+        frame = self._rt_pending
+        if frame is None or overlay_rejection_reason(
+            result, frame.session_id, frame.frame_id, frame.timestamp_ms,
+            result.completed_monotonic, math.inf,
+        ):
+            self._log_overlay_drop(result, "does not match the sampled frame")
+            return
+        self._rt_pending = None
+        self._rt_latest = result
+        self._rt_counts["analyzed"] += 1
+        latency = (time.perf_counter() - result.submitted_monotonic) * 1000
+        logger.debug("Real-time analysis frame=%d timestamp_ms=%.3f latency_ms=%.1f stages_ms=%s",
+                     result.frame_id, result.timestamp_ms, latency, result.stage_ms)
+        evidence_frame = replace(frame, image=self._resize_for_display(frame.image))
+        self._record_history_result(result, evidence_frame)
+        if self.controller.state is PlaybackState.PLAYING:
+            self._alerts.observe(evidence_frame, result.detections)
+        if (frame.frame_id, frame.session_id) == (self._displayed_frame_id, self._displayed_session_id):
+            snapshot = self._current_snapshot()
+            if snapshot is not None:
+                self._display_frame(snapshot, result.detections, count_for_fps=False)
+            self._rt_counts["current_frame_results"] += 1
+        else:
+            self._rt_counts["earlier_frame_results"] += 1
+        if not self._compact_video:
+            self._show_raw_signs(frame, result.detections)
+        self._show_realtime_detections()
+        if self._source_eof:
+            self._finish_realtime("eof")
+
+    def _show_realtime_detections(self) -> None:
+        latest = self._rt_latest
+        if self._compact_video:
+            self._show_current_signs(tuple(d.cnn_class_id for d in latest.detections) if latest else ())
+            text = ""
+            if latest is not None and (latest.frame_id, latest.session_id) != (
+                self._displayed_frame_id, self._displayed_session_id
+            ):
+                text = f"Earlier analyzed frame ({latest.timestamp_ms / 1000:.2f} s)"
+            if self.result_origin.get() != text:
+                self.result_origin.set(text)
+
+    def _finish_realtime(self, reason: str) -> None:
+        if reason == "eof":
+            self._complete_history_write(wait=True)
+            if self._history_session_id and self._history_list_session_id == self._history_session_id:
+                self._show_history_entries(self._history_session_id)
+        if self._rt_counts:
+            counts = self._rt_counts.copy()
+            counts["cancelled"] += self._rt_pending is not None
+            counts["decoded_not_displayed"] = counts["decoded"] - counts["displayed"]
+            counts["render_ms"] = round(self._rt_render_ms, 1)
+            logger.info("Real-time playback %s: %s", reason, dict(counts))
+            self._rt_counts.clear()
+            self._rt_render_ms = 0.0
+        if reason == "eof":
+            self._alerts.complete()
+            self._simulation.finish()
+
     def _clock_index(self, display_delay_ms: int = 0) -> int:
         elapsed = time.perf_counter() - self._clock_started - display_delay_ms / 1000
         return self._clock_frame + math.floor(elapsed / self._frame_interval)
@@ -1274,11 +1523,13 @@ class DesktopVideoPlayer:
         snapshot: DisplayFrame,
         detections: tuple[ClassifiedDetection, ...] = (),
         count_for_fps: bool = True,
+        preview: Image.Image | None = None,
     ) -> None:
         try:
             overlays = (
                 self._tracker.update(snapshot, detections)
-                if not self._full_mode and self.controller.state is PlaybackState.PLAYING else detections
+                if not self._full_mode and not self._realtime
+                and self.controller.state is PlaybackState.PLAYING else detections
             )
             display_frame = (
                 draw_overlay(
@@ -1290,8 +1541,10 @@ class DesktopVideoPlayer:
                 if overlays
                 else snapshot.image
             )
-            rgb_frame = cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB)
-            self._presented_image = Image.fromarray(rgb_frame)
+            self._presented_image = (
+                preview if preview is not None and not overlays else
+                Image.fromarray(cv2.cvtColor(display_frame, cv2.COLOR_BGR2RGB))
+            )
             self._resize_video_view()
         except (cv2.error, tk.TclError, ValueError) as exc:
             raise FrameDisplayError("Could not display a decoded video frame.") from exc
@@ -1306,20 +1559,26 @@ class DesktopVideoPlayer:
         ):
             self._present_vehicle(snapshot)
         if (
+            not self._realtime and
             (self.controller.state is PlaybackState.PLAYING or (self._source_eof and self._frame_buffer))
             and snapshot.session_id == self.inference.session_id
         ):
             self._alerts.observe(snapshot, detections)
         elif (
-            not self._full_mode and detections and self.controller.state is PlaybackState.PAUSED
+            not self._full_mode and not self._realtime
+            and detections and self.controller.state is PlaybackState.PAUSED
             and snapshot.session_id == self.inference.session_id
         ):
             self._show_detection_status(snapshot, detections)
         if self.vehicle_simulation is not None:
             self.vehicle_simulation.refresh()
         if count_for_fps:
-            self._display_times.append(time.perf_counter())
-            self._update_position()
+            now = time.perf_counter()
+            self._display_times.append(now)
+            if not self._realtime or now >= self._rt_position_update_at:
+                self._update_position()
+                if self._realtime:
+                    self._rt_position_update_at = now + 0.1
 
     def _resize_video_view(self, _event: tk.Event | None = None) -> None:
         image = self._presented_image
@@ -1346,9 +1605,11 @@ class DesktopVideoPlayer:
             )
 
     @classmethod
-    def _resize_for_display(cls, frame: np.ndarray) -> np.ndarray:
+    def _resize_for_display(
+        cls, frame: np.ndarray, max_size: tuple[int, int] | None = None
+    ) -> np.ndarray:
         height, width = frame.shape[:2]
-        max_width, max_height = cls.MAX_DISPLAY_SIZE
+        max_width, max_height = max_size or cls.MAX_DISPLAY_SIZE
         scale = min(max_width / width, max_height / height, 1.0)
         if scale >= 1.0:
             return frame
@@ -1384,9 +1645,21 @@ class DesktopVideoPlayer:
         )
 
     def _begin_playback(self, frame: np.ndarray, status: str) -> None:
-        self._full_mode = self._compact_video or self.full_analysis_var.get()
+        self._full_mode = self.full_analysis_var.get()
+        self._realtime = self._realtime_enabled and not self._full_mode
         self._frame_interval = 1.0 / self.controller.fps
+        if self._realtime:
+            if hasattr(self, "analysis_progress_label"):
+                self.analysis_progress_label.grid_remove()
+            self._present_realtime(self._realtime_snapshot(frame, 0))
+            self.controller.prefetch_sequential_frame(self._realtime_preparation())
+            self._start_realtime_clock()
+            self._set_status(status)
+            self._schedule_next_frame()
+            return
         if self._full_mode:
+            if hasattr(self, "analysis_progress_label"):
+                self.analysis_progress_label.grid()
             self._clear_frame()
             self._next_frame_time = time.perf_counter()
             self._start_full_segment(frame, 0)
@@ -1463,55 +1736,70 @@ class DesktopVideoPlayer:
             ):
                 track_by_index[index] = track_id
 
-        frame_saved = False
-        for index, detection in enumerate(result.detections):
-            track_id = track_by_index.get(index)
-            try:
-                thumbnail = None
-                if frame is not None:
-                    height, width = frame.image.shape[:2]
-                    scale = (width / frame.source_width, height / frame.source_height) * 2
-                    box = clip_bbox(tuple(a * b for a, b in zip(detection.bbox, scale)), width, height)
-                    if box is not None:
-                        x1, y1, x2, y2 = box
-                        crop = cv2.resize(frame.image[y1:y2, x1:x2], (26, 26), interpolation=cv2.INTER_AREA)
-                        encoded, data = cv2.imencode(".png", crop)
-                        if encoded:
-                            thumbnail = data.tobytes()
-                saved = self._history_store.record_detection(
-                    session_id,
-                    detection,
-                    result.frame_id,
-                    result.timestamp_ms,
-                    track_id,
-                    index,
-                    thumbnail,
-                )
-            except (OSError, sqlite3.Error, ValueError, cv2.error) as exc:
-                logger.exception(
-                    "Could not save recognition for session %s frame %s.",
-                    session_id,
-                    result.frame_id,
-                )
-                self.history_status_var.set(
-                    f"History write failed: {type(exc).__name__}"
-                )
-                return
-            if not saved:
-                continue
-            frame_saved = True
-            key = (
-                f"track:{track_id}"
-                if track_id is not None
-                else f"frame:{result.frame_id}:detection:{index}"
+        if self._realtime:
+            if self._history_executor is None:
+                self._history_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-history")
+            write = self._history_executor.submit(
+                self._write_history_frame, session_id, result, frame, track_by_index,
             )
-            self._history_record_keys.add(key)
+            self._history_write = (session_id, result.frame_id, write)
+            return
+        try:
+            frame_saved = self._write_history_frame(session_id, result, frame, track_by_index)
+        except (OSError, sqlite3.Error, ValueError, cv2.error) as exc:
+            self._show_history_error(exc)
+        else:
+            self._history_frame_saved(session_id, result.frame_id, frame_saved)
 
-        if frame_saved:
-            self._history_recorded_frame_ids.add(result.frame_id)
-            if self._history_list_session_id == session_id and time.monotonic() >= self._next_history_refresh:
-                self._next_history_refresh = time.monotonic() + 0.8
-                self._show_history_entries(session_id)
+    def _write_history_frame(
+        self, session_id: str, result: InferenceResult, frame: DisplayFrame | None,
+        track_by_index: dict[int, int],
+    ) -> int:
+        records = []
+        for index, detection in enumerate(result.detections):
+            thumbnail = None
+            if frame is not None:
+                height, width = frame.image.shape[:2]
+                scale = (width / frame.source_width, height / frame.source_height) * 2
+                box = clip_bbox(tuple(a * b for a, b in zip(detection.bbox, scale)), width, height)
+                if box is not None:
+                    x1, y1, x2, y2 = box
+                    crop = cv2.resize(frame.image[y1:y2, x1:x2], (26, 26), interpolation=cv2.INTER_AREA)
+                    encoded, data = cv2.imencode(".png", crop)
+                    if encoded:
+                        thumbnail = data.tobytes()
+            records.append((detection, track_by_index.get(index), index, thumbnail))
+        return self._history_store.record_frame(session_id, result.frame_id, result.timestamp_ms, records)
+
+    def _complete_history_write(self, *, wait: bool = False) -> bool:
+        pending = getattr(self, "_history_write", None)
+        if pending is None:
+            return True
+        session_id, frame_id, write = pending
+        if not wait and not write.done():
+            return False
+        self._history_write = None
+        try:
+            saved = write.result()
+        except (OSError, sqlite3.Error, ValueError, cv2.error) as exc:
+            self._show_history_error(exc)
+        else:
+            self._history_frame_saved(session_id, frame_id, saved)
+        return True
+
+    def _show_history_error(self, exc: Exception) -> None:
+        logger.exception("Could not save recognition frame.")
+        self.history_status_var.set(f"History write failed: {type(exc).__name__}")
+
+    def _history_frame_saved(self, session_id: str, frame_id: int, saved: int) -> None:
+        if not saved or self._history_session_id != session_id:
+            return
+        self._history_recorded_frame_ids.add(frame_id)
+        if (not getattr(self, "_disposed", False) and not getattr(self, "_history_reviewing", False)
+                and not (self._realtime and self._source_eof)
+                and self._history_list_session_id == session_id and time.monotonic() >= self._next_history_refresh):
+            self._next_history_refresh = time.monotonic() + (2.0 if self._realtime else 0.8)
+            self._show_history_entries(session_id)
 
     def _poll_full_analysis(self) -> None:
         analysis = self._full
@@ -1629,7 +1917,7 @@ class DesktopVideoPlayer:
                 f"{index}. {VIETNAMESE_CLASSES[d.cnn_class_id]}"
                 for index, d in enumerate(detections, 1)
             ])
-            self.raw_sign_panel.grid(row=5 if self.vehicle_simulation is not None else 8,
+            self.raw_sign_panel.grid(row=6 if self.vehicle_simulation is not None else 8,
                                      column=0, sticky="ew", pady=(3, 0))
             self.raw_sign_picker.current(0)
             self._select_raw_sign()
@@ -1792,6 +2080,16 @@ class DesktopVideoPlayer:
             self._start_history_session(self.controller.path)
 
     def _invalidate_ai(self, reason: object, *, preserve_alerts: bool = False) -> None:
+        if self._realtime:
+            self._finish_realtime(getattr(getattr(reason, "event_type", None), "value", str(reason)))
+            self._rt_counts.clear()
+            self._rt_decoded = self._rt_pending = self._rt_latest = None
+            self._rt_preview = None
+            self._rt_last_pts = None
+            self._rt_position_update_at = 0.0
+            if self._compact_video:
+                self.result_origin.set("")
+                self._show_current_signs(())
         self.inference.invalidate(reason)
         self._tracker.reset()
         if not preserve_alerts:
@@ -1963,7 +2261,8 @@ class DesktopVideoPlayer:
 
     def _schedule_ai_poll(self) -> None:
         if self._ai_poll_after_id is None:
-            self._ai_poll_after_id = self.root.after(25, self._poll_ai_results)
+            reviewing_result = self._realtime and self._rt_pending is not None
+            self._ai_poll_after_id = self.root.after(10 if reviewing_result else 25, self._poll_ai_results)
 
     def _poll_ai_results(self) -> None:
         self._ai_poll_after_id = None
@@ -1994,15 +2293,24 @@ class DesktopVideoPlayer:
                     self._start_clock()
                     self._set_status("Playing.")
                     self._schedule_next_frame()
-        result = self.inference.poll_result()
+        result = self.inference.poll_result() if self._complete_history_write() else None
         if result is not None:
             try:
                 self._handle_inference_result(result)
             except FrameDisplayError as exc:
                 logger.exception("Could not render AI result for frame %s.", result.frame_id)
                 self._set_status(str(exc))
-        self._update_ai_metrics()
+        now = time.perf_counter()
+        if not self._realtime or now >= self._rt_metrics_update_at:
+            self._update_ai_metrics()
+            if self._realtime:
+                self._rt_metrics_update_at = now + 0.25
         if self.inference.status.startswith("AI Error:") and not self._reported_ai_error:
+            if self._realtime and self._rt_pending is not None:
+                self._rt_pending = None
+                self._rt_counts["failed"] += 1
+                if self._source_eof:
+                    self._finish_realtime("eof")
             self._set_status("AI Error")
             self._reported_ai_error = True
         elif not self.inference.status.startswith("AI Error:"):
@@ -2017,6 +2325,9 @@ class DesktopVideoPlayer:
 
     def _handle_inference_result(self, result: InferenceResult) -> None:
         if getattr(self, "_history_reviewing", False):
+            return
+        if self._realtime:
+            self._handle_realtime_result(result)
             return
         if result.session_id != self.inference.session_id:
             self._log_overlay_drop(
@@ -2218,6 +2529,8 @@ class DesktopVideoPlayer:
             alert_diagnostics.get("played", 0),
             alert_diagnostics.get("expired", 0),
         )
+        if self._realtime and self._rt_counts:
+            logger.debug("Real-time playback progress: %s", dict(self._rt_counts))
 
     def _refresh_controls(self) -> None:
         state = self.controller.state
@@ -2247,6 +2560,10 @@ class DesktopVideoPlayer:
         self.replay_button.configure(
             state=tk.NORMAL if has_video else tk.DISABLED
         )
+        if hasattr(self, "mode_button"):
+            self.mode_button.configure(
+                state=tk.DISABLED if state in {PlaybackState.PLAYING, PlaybackState.PAUSED} else tk.NORMAL
+            )
         self.seek_bar.configure(
             to=max(0, (self.controller.frame_count or 1) - 1),
             state=tk.NORMAL if can_seek else tk.DISABLED,
@@ -2279,6 +2596,8 @@ class DesktopVideoPlayer:
                 current_time = total_time
             elif state is PlaybackState.STOPPED:
                 current_time = 0.0
+            elif self._realtime and self._displayed_timestamp_ms is not None:
+                current_time = self._displayed_timestamp_ms / 1000
             else:
                 current_time = (
                     max(0, self._displayed_frame_id) / fps

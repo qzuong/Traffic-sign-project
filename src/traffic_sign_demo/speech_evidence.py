@@ -32,4 +32,10 @@ def speech_veto(rgb_tensor: np.ndarray, class_id: int) -> str | None:
         blue = (hue >= 89) & (hue <= 132) & (saturation >= 65) & (value >= 45)
         if blue[_CENTRE].mean() < 0.30:
             return "mandatory_blue_face_unverified"
+    if class_id == 35:
+        # The distance marker's white numerals can pass the blue-face check,
+        # but the lower centre lacks the vertical stem of the straight arrow.
+        stem = bright_neutral[14:23, 11:19]
+        if np.count_nonzero(stem.any(axis=1)) < 4:
+            return "straight_arrow_stem_unverified"
     return None

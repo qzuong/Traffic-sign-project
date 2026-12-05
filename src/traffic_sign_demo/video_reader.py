@@ -36,6 +36,13 @@ class VideoReader:
             return None
         return self._frame_count / self._fps
 
+    @property
+    def timestamp_ms(self) -> float | None:
+        if self._capture is None:
+            return None
+        timestamp = self._capture.get(cv2.CAP_PROP_POS_MSEC)
+        return timestamp if math.isfinite(timestamp) and timestamp >= 0 else None
+
     def open(self) -> None:
         if self._capture is not None:
             raise VideoReaderError("Video is already open.")
