@@ -32,7 +32,7 @@ class TrackedVoiceAlerts:
     """Confirm sign observations and schedule one current Vietnamese clip at a time."""
 
     def __init__(self, min_observations=2, capacity=3, play=_play_spoken_clip, stop=_stop_clip,
-                 *, clock=time.monotonic, on_confirmation=None) -> None:
+                 *, clock=time.monotonic, on_confirmation=None, on_observation=None) -> None:
         if capacity < 1:
             raise ValueError("Voice queue capacity must be positive.")
         self._tracker = AlertTracks(min_observations)
@@ -40,6 +40,7 @@ class TrackedVoiceAlerts:
         self._play, self._stop = play, stop
         self._clock = clock
         self._on_confirmation = on_confirmation
+        self._on_observation = on_observation
         self._condition = threading.Condition()
         self._pending: dict[int, _Pending] = {}
         self._generation = 0
@@ -174,6 +175,8 @@ class TrackedVoiceAlerts:
             self._counts["peak_queue"] = max(self._counts["peak_queue"], len(self._pending))
             if self._pending:
                 self._condition.notify()
+            if detections and self._on_observation is not None:
+                self._on_observation(frame, detections, seen)
             return [(track.id, track.box, track.confirmed) for track in seen]
 
     def _priority(self, track_id: int, now: float) -> tuple[bool, bool, bool, float, int]:

@@ -14,6 +14,7 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from ..vehicle_simulation.tk_renderer import SimulationPanel
+from .alert_tracking import AlertTrack
 from .inference_service import DEFAULT_DEMO_DETECTOR, InferenceService
 from .playback_controller import PlaybackController, PlaybackEvent, PlaybackEventType, PlaybackState, PlaybackStateError
 from .simulation_events import JsonlSimulationPublisher, SimulationEvent, SimulationSession
@@ -27,6 +28,7 @@ from .vision import (
 from .video_reader import VideoReaderError
 from .sign_tracking import SignTracker
 from .tracked_voice_alerts import TrackedVoiceAlerts
+from .vietnamese_labels import VIETNAMESE_CLASSES
 
 logger = logging.getLogger(__name__)
 SIGN_IMAGE_DIRECTORY = Path(__file__).resolve().parents[2] / "assets" / "traffic_signs"
@@ -97,8 +99,11 @@ class DesktopVideoPlayer:
         )
         self._simulation_publisher = JsonlSimulationPublisher(directory)
         self._simulation = SimulationSession(self._simulation_publisher)
-        self._alerts = TrackedVoiceAlerts(min_observations=alert_observations,
-                                          on_confirmation=self._observe_simulation_event)
+        self._alerts = TrackedVoiceAlerts(
+            min_observations=alert_observations,
+            on_confirmation=self._observe_simulation_event,
+            on_observation=self._show_detection_status,
+        )
         self._pause_rewind = False
         self._photo: ImageTk.PhotoImage | None = None
         self._presented_image: Image.Image | None = None
@@ -208,9 +213,20 @@ class DesktopVideoPlayer:
         self.simulation_sign_var = tk.StringVar(value="—")
         self.simulation_event_type_var = tk.StringVar(value="—")
         self.simulation_action_var = tk.StringVar(value="Chưa có sự kiện")
+        self.detection_status_var = tk.StringVar(value="Chưa có kết quả nhận diện")
+
+        # The standalone player already uses sidebar space for its vehicle panel.
+        standalone = self.vehicle_simulation is not None
+        self.detection_status_label = ttk.Label(
+            video_column if standalone else event_card,
+            textvariable=self.detection_status_var,
+            style="Status.TLabel" if standalone else "EventAction.TLabel",
+            wraplength=300, justify=tk.LEFT,
+        )
+        self.detection_status_label.grid(row=4 if standalone else 7, column=0, sticky="w", pady=(8, 0))
 
         ttk.Label(
-            event_card, text="Biển báo", style="EventField.TLabel"
+            event_card, text="Biển báo đã xác nhận gần nhất", style="EventField.TLabel"
         ).grid(row=0, column=0, sticky="w")
         sign_row = ttk.Frame(event_card, style="EventContent.TFrame")
         sign_row.grid(row=1, column=0, sticky="ew", pady=(4, 8))
@@ -514,6 +530,7 @@ class DesktopVideoPlayer:
         wraplength = max(160, event.width - 52)
         self.simulation_event_type_label.configure(wraplength=wraplength)
         self.simulation_action_label.configure(wraplength=wraplength)
+        self.detection_status_label.configure(wraplength=wraplength)
 
     def open_video(self) -> None:
         selected = filedialog.askopenfilename(
@@ -850,6 +867,11 @@ class DesktopVideoPlayer:
             and snapshot.session_id == self.inference.session_id
         ):
             self._alerts.observe(snapshot, detections)
+        elif (
+            detections and self.controller.state is PlaybackState.PAUSED
+            and snapshot.session_id == self.inference.session_id
+        ):
+            self._show_detection_status(snapshot, detections)
         if self.vehicle_simulation is not None:
             self.vehicle_simulation.refresh()
         if count_for_fps:
@@ -1115,11 +1137,12 @@ class DesktopVideoPlayer:
                              event.event_type, event.source_frame_id,
                              self.vehicle_simulation.vehicle.state.value)
             logger.debug(
-                "Confirmed simulation event id=%s type=%s class_id=%s track_id=%s.",
+                "Simulation panel event id=%s type=%s class_id=%s track_id=%s status=%s.",
                 event.event_id,
                 event.event_type,
                 event.class_id,
                 event.track_id,
+                event.decision_status,
             )
             formatted = self._format_simulation_event(event)
             if formatted is not None:
@@ -1128,6 +1151,37 @@ class DesktopVideoPlayer:
                 self.simulation_event_type_var.set(event.event_type)
                 self.simulation_action_var.set(event.suggested_action)
                 self._set_simulation_sign_image(event.class_id)
+
+    def _show_detection_status(
+        self,
+        frame: DisplayFrame,
+        detections: tuple[ClassifiedDetection, ...],
+        tracks: list[AlertTrack] | None = None,
+    ) -> None:
+        if tracks is None:
+            entries = [
+                (d.cnn_class_id, "Không đủ điều kiện" if d.speech_veto else "Chưa xác nhận")
+                for d in detections
+            ]
+            title = "Nhận diện khi dừng"
+        else:
+            entries = [
+                (
+                    track.votes[-1][1] if track.votes and track.votes[-1][0] == frame.timestamp_ms else None,
+                    "Không đủ điều kiện" if track.speech_block else
+                    "Đang chờ xác nhận" if track.confirmed is None else "Đủ điều kiện",
+                )
+                for track in tracks
+            ]
+            title = "Nhận diện gần nhất"
+        labels = [f"{VIETNAMESE_CLASSES.get(label, 'Chưa phân loại')} · {status}"
+                  for label, status in entries[:3]]
+        if len(entries) > 3:
+            labels.append(f"+{len(entries) - 3} biển báo")
+        if labels:
+            self.detection_status_var.set(
+                "\n".join([f"{title} ({frame.timestamp_ms / 1000:.3f} s)", *labels])
+            )
 
     @staticmethod
     def _format_simulation_event(event: SimulationEvent) -> str | None:
@@ -1178,6 +1232,7 @@ class DesktopVideoPlayer:
         self.simulation_sign_var.set("—")
         self.simulation_event_type_var.set("—")
         self.simulation_action_var.set("Chưa có sự kiện")
+        self.detection_status_var.set("Chưa có kết quả nhận diện")
         self._set_simulation_sign_image(None)
 
     def _clear_simulation_session(self) -> None:

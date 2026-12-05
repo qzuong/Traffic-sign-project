@@ -198,6 +198,7 @@ class SimulationUiTests(unittest.TestCase):
         self.player.simulation_sign_var = Mock()
         self.player.simulation_event_type_var = Mock()
         self.player.simulation_action_var = Mock()
+        self.player.detection_status_var = Mock()
         self.player.simulation_image_label = Mock()
         self.player._set_simulation_sign_image = Mock()
         self.player.inference = Mock(session_id=7)
@@ -207,6 +208,40 @@ class SimulationUiTests(unittest.TestCase):
         self.player._overlay_drop_log_times = {}
         self.player._overlay_rejection_counts = {}
         self.player._update_ai_metrics = Mock()
+
+    def test_video_panel_distinguishes_pending_withheld_and_confirmed(self):
+        self.player._simulation.begin(7)
+        blocked = replace(SECOND_SIGN, cnn_class_id=35, speech_veto="mandatory_blue_face_unverified")
+        alerts = TrackedVoiceAlerts(
+            play=lambda _class_id: 0, stop=Mock(),
+            on_confirmation=self.player._observe_simulation_event,
+            on_observation=self.player._show_detection_status,
+        )
+        try:
+            alerts.observe(frame(100), (SIGN, blocked))
+            pending = self.player.detection_status_var.set.call_args.args[0]
+            self.assertIn("Nhường đường · Đang chờ xác nhận", pending)
+            self.assertIn("Đi thẳng · Không đủ điều kiện", pending)
+            self.player.simulation_sign_var.set.assert_not_called()
+            alerts.observe(frame(200), (SIGN, blocked))
+            self.assertIn("Nhường đường · Đủ điều kiện",
+                          self.player.detection_status_var.set.call_args.args[0])
+            self.player.simulation_event_type_var.set.assert_called_once_with("YIELD_SIGN")
+            records = self.player._simulation.publisher.publish_simulation_event.call_args_list
+            self.assertEqual([r.args[0].decision_status for r in records], ["confirmed", "withheld"])
+        finally:
+            alerts.close()
+
+    def test_paused_preview_and_resume_preserve_confirmed_event_panel(self):
+        self.player._simulation.begin(7)
+        self.player._observe_simulation_event(frame(), track())
+        self.player._invalidate_ai("pause seek", preserve_alerts=True)
+        self.player._show_detection_status(frame(), (replace(SIGN, cnn_class_id=12),))
+        self.assertIn("Đường ưu tiên · Chưa xác nhận",
+                      self.player.detection_status_var.set.call_args.args[0])
+        self.player._invalidate_ai("resume", preserve_alerts=True)
+        self.player.simulation_event_type_var.set.assert_called_once_with("YIELD_SIGN")
+        self.player._simulation.publisher.publish_simulation_event.assert_called_once()
 
     def test_replay_seek_and_open_restart_session_and_clear_panel(self):
         ids = set()

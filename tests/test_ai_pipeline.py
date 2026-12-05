@@ -602,6 +602,7 @@ class BufferedFrameInferenceTests(unittest.TestCase):
         player.simulation_sign_var = Mock()
         player.simulation_event_type_var = Mock()
         player.simulation_action_var = Mock()
+        player.detection_status_var = Mock()
         player.simulation_image_label = Mock()
         player._refresh_controls = Mock()
         player.status_var = Mock()
