@@ -125,6 +125,38 @@ class VideoReader:
         except cv2.error as exc:
             raise VideoReaderError(f"Could not seek in video file: {self.path}") from exc
 
+    def seek_sequential(self, frame_index: int) -> tuple[np.ndarray, int]:
+        """Decode from frame zero when indexed seeking cannot verify the requested frame."""
+        if self._capture is None:
+            raise VideoReaderError("Video is not open.")
+        if self._frame_count is None:
+            raise VideoReaderError("The video frame count is unavailable; seeking is disabled.")
+        if not 0 <= frame_index < self._frame_count:
+            raise VideoReaderError(
+                f"Frame index must be between 0 and {self._frame_count - 1}."
+            )
+
+        try:
+            if not self._capture.set(cv2.CAP_PROP_POS_FRAMES, 0):
+                raise VideoReaderError("Could not rewind video for exact frame decoding.")
+            frame = None
+            for _ in range(frame_index + 1):
+                success, frame = self._capture.read()
+                if not success or frame is None or frame.size == 0:
+                    raise VideoReaderError(
+                        f"Could not decode exact frame {frame_index} sequentially."
+                    )
+            position = float(self._capture.get(cv2.CAP_PROP_POS_FRAMES))
+            if not math.isfinite(position) or round(position) != frame_index + 1:
+                raise VideoReaderError(
+                    f"Sequential decoder could not verify frame {frame_index}."
+                )
+            return frame, frame_index
+        except cv2.error as exc:
+            raise VideoReaderError(
+                f"Could not decode exact frame {frame_index} from: {self.path}"
+            ) from exc
+
     def skip(self) -> bool:
         if self._capture is None:
             raise VideoReaderError("Video is not open.")

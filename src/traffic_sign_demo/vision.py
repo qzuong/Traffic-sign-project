@@ -35,6 +35,7 @@ class InferenceResult:
     elapsed_ms: float
     detections: tuple[ClassifiedDetection, ...]
     stage_ms: dict[str, float] = field(default_factory=dict)
+    yolo_detection_count: int | None = None
 
     @property
     def generation(self) -> int:

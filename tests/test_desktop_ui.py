@@ -13,6 +13,12 @@ from src.traffic_sign_demo import main as app_main
 from src.traffic_sign_demo.class_mapping import load_class_mapping
 from src.traffic_sign_demo.desktop_ui import SIGN_IMAGE_DIRECTORY, DesktopVideoPlayer
 from src.traffic_sign_demo.playback_controller import PlaybackState
+from src.traffic_sign_demo.recognition_history import (
+    RecognitionHistoryEntry,
+    RecognitionHistoryStore,
+    RecognitionHistoryTracker,
+)
+from src.traffic_sign_demo.vision import ClassifiedDetection, DisplayFrame, InferenceResult
 
 
 class DesktopVideoPlayerTests(unittest.TestCase):
@@ -79,13 +85,20 @@ class DesktopVideoPlayerTests(unittest.TestCase):
             widget = Mock()
             widget.parent = args[0] if args else None
             widget.options = kwargs
+            if kwargs.get("style") == "History.Treeview":
+                widget.get_children.return_value = ()
             widgets.append(widget)
             return widget
 
         root = Mock()
         controller = Mock()
+        controller.state = PlaybackState.STOPPED
+        controller.path = None
+        controller.frame_count = None
         inference = Mock(status="AI Ready")
         inference.worker_status = {"yolo": {}, "cnn": {}}
+        history_store = Mock()
+        history_store.list_sessions.return_value = ()
         style = Mock()
         patches = (
             patch("src.traffic_sign_demo.desktop_ui.ttk.Frame", side_effect=widget_factory),
@@ -93,12 +106,17 @@ class DesktopVideoPlayerTests(unittest.TestCase):
             patch("src.traffic_sign_demo.desktop_ui.ttk.Label", side_effect=widget_factory),
             patch("src.traffic_sign_demo.desktop_ui.ttk.Scale", side_effect=widget_factory),
             patch("src.traffic_sign_demo.desktop_ui.ttk.Separator", side_effect=widget_factory),
+            patch("src.traffic_sign_demo.desktop_ui.ttk.Treeview", side_effect=widget_factory),
+            patch("src.traffic_sign_demo.desktop_ui.ttk.Scrollbar", side_effect=widget_factory),
             patch("src.traffic_sign_demo.desktop_ui.ttk.Button", side_effect=widget_factory),
+            patch("src.traffic_sign_demo.desktop_ui.ttk.Checkbutton", side_effect=widget_factory),
+            patch("src.traffic_sign_demo.desktop_ui.ttk.Combobox", side_effect=widget_factory),
             patch("src.traffic_sign_demo.desktop_ui.ttk.Entry", side_effect=widget_factory),
             patch("src.traffic_sign_demo.desktop_ui.tk.Scale", side_effect=widget_factory),
             patch("src.traffic_sign_demo.desktop_ui.ttk.Style", return_value=style),
             patch("src.traffic_sign_demo.desktop_ui.tk.StringVar", side_effect=FakeVariable),
             patch("src.traffic_sign_demo.desktop_ui.tk.DoubleVar", side_effect=FakeVariable),
+            patch("src.traffic_sign_demo.desktop_ui.tk.BooleanVar", side_effect=FakeVariable),
             patch("src.traffic_sign_demo.desktop_ui.cv2.setNumThreads"),
             patch("src.traffic_sign_demo.desktop_ui.InferenceService", return_value=inference),
             patch("src.traffic_sign_demo.desktop_ui.JsonlSimulationPublisher"),
@@ -106,6 +124,10 @@ class DesktopVideoPlayerTests(unittest.TestCase):
             patch("src.traffic_sign_demo.desktop_ui.TrackedVoiceAlerts"),
             patch("src.traffic_sign_demo.desktop_ui.SignTracker"),
             patch("src.traffic_sign_demo.desktop_ui.SimulationPanel", side_effect=widget_factory),
+            patch(
+                "src.traffic_sign_demo.desktop_ui.RecognitionHistoryStore",
+                return_value=history_store,
+            ),
             patch.object(DesktopVideoPlayer, "_schedule_ai_poll"),
         )
         with ExitStack() as stack:
@@ -114,7 +136,11 @@ class DesktopVideoPlayerTests(unittest.TestCase):
             tab = Mock()
             embedded = DesktopVideoPlayer(root, controller=controller, parent=tab, inference=inference)
             self.assertIsNone(embedded.vehicle_simulation)
-            self.assertEqual(embedded.events_panel.grid.call_args.kwargs["row"], 0)
+            embedded.events_panel.grid.assert_not_called()
+            embedded.status_label.grid.assert_not_called()
+            self.assertEqual(embedded.current_empty.options["text"], "No traffic signs detected")
+            self.assertEqual(embedded.history_overlay_button.options["text"], "Detection Overlay")
+            self.assertEqual(embedded.history_panel.grid.call_args.kwargs["row"], 1)
             self.assertEqual(embedded.content_frame.columnconfigure.call_args_list[0].kwargs["weight"], 8)
             widgets.clear()
             style.reset_mock()
@@ -133,7 +159,7 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         self.assertEqual(player.seek_bar.options["style"], "Horizontal.TScale")
         self.assertEqual(player.simulation_sign_var.get(), "—")
         self.assertEqual(player.simulation_event_type_var.get(), "—")
-        self.assertEqual(player.simulation_action_var.get(), "Chưa có sự kiện")
+        self.assertEqual(player.simulation_action_var.get(), "No event")
         self.assertEqual(player.simulation_image_label.options["text"], "—")
         self.assertEqual(
             (player.simulation_image_frame.options["width"],
@@ -256,13 +282,14 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         self.assertIsNone(player._simulation_image_cache[13])
         self.assertIsNone(player._simulation_image_cache[14])
 
-    def test_playback_status_is_short_and_vietnamese(self) -> None:
-        self.assertEqual(DesktopVideoPlayer._user_status("Ready to open a video."), "Sẵn sàng")
-        self.assertEqual(DesktopVideoPlayer._user_status("Paused."), "Đã tạm dừng")
-        self.assertEqual(DesktopVideoPlayer._user_status("Playing."), "Đang phát video")
+    def test_playback_status_is_short_and_english(self) -> None:
+        self.assertEqual(DesktopVideoPlayer._user_status("Ready to open a video."), "Ready")
+        self.assertEqual(DesktopVideoPlayer._user_status("Paused."), "Paused")
+        self.assertEqual(DesktopVideoPlayer._user_status("Playing."), "Playing")
+        self.assertEqual(DesktopVideoPlayer._user_status("Loading models."), "Loading AI Models")
         self.assertEqual(
             DesktopVideoPlayer._user_status("AI Error: CNN worker failed"),
-            "Không thể khởi động hệ thống nhận diện. Vui lòng kiểm tra nhật ký lỗi.",
+            "Traffic sign recognition is unavailable. Check the application log.",
         )
 
     def test_debug_logging_retains_performance_and_event_metrics(self) -> None:
@@ -317,6 +344,9 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         player._refresh_controls = Mock()
         player._schedule_next_frame = Mock()
         player.status_var = Mock()
+        player.full_analysis_var = Mock()
+        player.full_analysis_var.get.return_value = False
+        player.analysis_progress = Mock()
 
         with patch("src.traffic_sign_demo.desktop_ui.filedialog.askopenfilename", return_value="demo.mp4"):
             player.open_video()
@@ -339,6 +369,117 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         for position in ("00:60", "00:nan", "45.267"):
             with self.subTest(position=position), self.assertRaises(ValueError):
                 DesktopVideoPlayer._parse_seek_position(position, 30)
+
+    def test_history_review_seeks_stored_frame_without_submitting_inference(self) -> None:
+        entry = RecognitionHistoryEntry(
+            1, "session", 7, 13, "Nhường đường", 0, "traffic_sign",
+            0.9, 0.95, 10, 12, 11, 333.0, 400.0, 366.0,
+            (12.0, 15.0, 42.0, 45.0),
+        )
+        player = object.__new__(DesktopVideoPlayer)
+        player._history_entries = (entry,)
+        player._history_review_session_id = "session"
+        player._history_reviewing = True
+        player._history_overlay = False
+        player._history_selected_index = None
+        player.controller = Mock(state=PlaybackState.PAUSED, frame_index=12)
+        player.controller.seek_exact.return_value = np.zeros((60, 80, 3), dtype=np.uint8)
+        player._cancel_scheduled_frame = Mock()
+        player._alerts = Mock()
+        player.history_overlay_button = Mock()
+        player._render_history_frame = Mock()
+        player._update_position = Mock()
+        player._set_status = Mock()
+        player.inference = Mock()
+
+        player._review_history_entry(0)
+
+        player.controller.seek_exact.assert_called_once_with(11)
+        player._render_history_frame.assert_called_once_with(
+            player.controller.seek_exact.return_value, 11, 366.0, entry
+        )
+        player.inference.submit.assert_not_called()
+        player.inference.invalidate.assert_not_called()
+
+    def test_inference_result_persists_all_signs_before_temporal_confirmation(self) -> None:
+        with TemporaryDirectory() as folder:
+            video = Path(folder) / "road.mp4"
+            video.write_bytes(b"video")
+            store = RecognitionHistoryStore(Path(folder) / "history")
+            session = store.start_session(video)
+            player = object.__new__(DesktopVideoPlayer)
+            player._history_session_id = session.session_id
+            player._history_reviewing = False
+            player._history_tracker = RecognitionHistoryTracker()
+            player._history_store = store
+            player._history_record_keys = set()
+            player._history_recorded_frame_ids = set()
+            player._history_list_session_id = None
+            player.history_status_var = Mock()
+            image = np.zeros((80, 180, 3), dtype=np.uint8)
+            image[15:50, 15:50] = 255
+            image[15:50, 110:145] = 255
+            frame = DisplayFrame(4, 20, 666.0, 180, 80, image)
+            detections = tuple(
+                ClassifiedDetection(
+                    bbox=box,
+                    yolo_class_id=0,
+                    yolo_class_name="traffic_sign",
+                    yolo_confidence=.9,
+                    cnn_class_id=13,
+                    cnn_class_name="yield",
+                    cnn_score=.8,
+                )
+                for box in ((15, 15, 50, 50), (110, 15, 145, 50))
+            )
+            result = InferenceResult(4, 20, 666.0, 1.0, 2.0, 10.0, detections)
+
+            player._record_history_result(result, frame)
+            player._record_history_result(result, frame)
+
+            records = store.list_entries(session.session_id)
+            self.assertEqual(len(records), 2)
+            self.assertEqual({record.class_id for record in records}, {13})
+            self.assertEqual({record.representative_frame_index for record in records}, {20})
+            self.assertTrue(all(record.thumbnail.startswith(b"\x89PNG") for record in records))
+
+    def test_history_sessions_and_entries_reload_from_persistent_store(self) -> None:
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            video = root / "road.mp4"
+            video.write_bytes(b"video")
+            store = RecognitionHistoryStore(root / "history")
+            session = store.start_session(video)
+            detection = ClassifiedDetection(
+                bbox=(12.0, 15.0, 42.0, 45.0),
+                yolo_class_id=0,
+                yolo_class_name="traffic_sign",
+                yolo_confidence=.9,
+                cnn_class_id=13,
+                cnn_class_name="yield",
+                cnn_score=.95,
+            )
+            store.record_detection(session.session_id, detection, 11, 366.0, 5, 0)
+
+            player = object.__new__(DesktopVideoPlayer)
+            player._history_store = RecognitionHistoryStore(root / "history")
+            player._history_session_id = None
+            player._history_photos = []
+            player.history_session_picker = Mock()
+            player.history_tree = Mock()
+            player.history_tree.get_children.return_value = ()
+            player.history_overlay_button = Mock()
+            player.history_status_var = Mock()
+            player._history_selected_index = None
+            player._refresh_controls = Mock()
+
+            player._refresh_history_sessions()
+
+            self.assertEqual(player._history_sessions[0].session_id, session.session_id)
+            self.assertEqual(len(player._history_entries), 1)
+            self.assertEqual(player._history_entries[0].representative_frame_index, 11)
+            player.history_session_picker.current.assert_called_once_with(0)
+            player.history_tree.insert.assert_called_once()
 
     def test_resize_for_display_downscales_once_without_mutating_source(self) -> None:
         frame = np.zeros((2160, 3840, 3), dtype=np.uint8)

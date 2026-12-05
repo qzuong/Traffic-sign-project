@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
+from datetime import datetime
+from io import BytesIO
 import logging
 import math
 import os
 import time
 import tkinter as tk
 from pathlib import Path
+import sqlite3
 from tkinter import filedialog, messagebox, ttk
 
 import cv2
@@ -15,13 +19,23 @@ from PIL import Image, ImageTk
 
 from ..vehicle_simulation.tk_renderer import SimulationPanel
 from .alert_tracking import AlertTrack
+from .full_analysis import FullAnalysis
 from .inference_service import DEFAULT_DEMO_DETECTOR, InferenceService
 from .playback_controller import PlaybackController, PlaybackEvent, PlaybackEventType, PlaybackState, PlaybackStateError
+from .recognition_history import (
+    RecognitionHistoryEntry,
+    RecognitionHistorySession,
+    RecognitionHistoryStore,
+    RecognitionHistoryTracker,
+    recognition_overlay,
+    video_fingerprint,
+)
 from .simulation_events import JsonlSimulationPublisher, SimulationEvent, SimulationSession
 from .vision import (
     ClassifiedDetection,
     DisplayFrame,
     InferenceResult,
+    clip_bbox,
     draw_overlay,
     overlay_rejection_reason,
 )
@@ -43,6 +57,10 @@ class DesktopVideoPlayer:
     SIMULATION_SIGN_IMAGE_SIZE = (80, 80)
     DEBUG_METRIC_INTERVAL_SECONDS = 5.0
     vehicle_simulation: SimulationPanel | None = None
+    _full: FullAnalysis | None = None
+    _full_mode = False
+    _compact_video = False
+    _history_reviewing = False
     UI_COLORS = {
         "window": "#F3F6FA",
         "surface": "#FFFFFF",
@@ -70,6 +88,7 @@ class DesktopVideoPlayer:
         detector: str = DEFAULT_DEMO_DETECTOR,
         alert_observations: int = 2,
         simulation_export_directory: Path | None = None,
+        history_directory: Path | None = None,
         parent: tk.Misc | None = None,
         inference: InferenceService | None = None,
     ) -> None:
@@ -98,6 +117,20 @@ class DesktopVideoPlayer:
             Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "TrafficSignDemo" / "simulation-events"
         )
         self._simulation_publisher = JsonlSimulationPublisher(directory)
+        self._analysis_directory = directory.parent / "video-analysis"
+        self._history_store = RecognitionHistoryStore(history_directory)
+        self._history_tracker = RecognitionHistoryTracker()
+        self._history_session_id: str | None = None
+        self._history_review_session_id: str | None = None
+        self._history_sessions: tuple[RecognitionHistorySession, ...] = ()
+        self._history_entries: tuple[RecognitionHistoryEntry, ...] = ()
+        self._history_record_keys: set[str] = set()
+        self._history_frames: dict[int, DisplayFrame] = {}
+        self._history_reviewing = False
+        self._history_overlay = False
+        self._history_review_snapshot: DisplayFrame | None = None
+        self._history_selected_index: int | None = None
+        self._history_recorded_frame_ids: set[int] = set()
         self._simulation = SimulationSession(self._simulation_publisher)
         self._alerts = TrackedVoiceAlerts(
             min_observations=alert_observations,
@@ -108,7 +141,7 @@ class DesktopVideoPlayer:
         self._photo: ImageTk.PhotoImage | None = None
         self._presented_image: Image.Image | None = None
         self._simulation_image_directory = SIGN_IMAGE_DIRECTORY
-        self._simulation_image_cache: dict[int, ImageTk.PhotoImage | None] = {}
+        self._simulation_image_cache: dict[int | tuple[int, int], ImageTk.PhotoImage | None] = {}
         self._active_simulation_image: ImageTk.PhotoImage | None = None
         self._updating_seekbar = False
         self._seeking_drag = False
@@ -184,111 +217,159 @@ class DesktopVideoPlayer:
         video_card.bind("<Configure>", self._resize_video_view)
 
         sidebar = ttk.Frame(content, style="EventPanel.TFrame")
-        sidebar.grid(row=0, column=1, sticky="new")
+        sidebar.grid(row=0, column=1, sticky="nsew")
         sidebar.columnconfigure(0, weight=1)
         if parent is None:
             self.vehicle_simulation = SimulationPanel(sidebar)
             self.vehicle_simulation.grid(row=0, column=0, sticky="ew", pady=(0, 10))
 
         events_panel = ttk.Frame(sidebar, style="EventPanel.TFrame")
-        events_panel.grid(row=1 if self.vehicle_simulation is not None else 0, column=0, sticky="ew")
+        if parent is None:
+            events_panel.grid(row=1, column=0, sticky="ew")
         events_panel.columnconfigure(0, weight=1)
         self.events_panel = events_panel
 
-        self.events_heading = ttk.Label(
-            events_panel,
-            text="Simulation Events",
-            style="EventHeader.TLabel",
-        )
-        self.events_heading.grid(row=0, column=0, sticky="ew")
+        self._compact_video = parent is not None
+        if not self._compact_video:
+            self.events_heading = ttk.Label(
+                events_panel,
+                text="Simulation Events",
+                style="EventHeader.TLabel",
+            )
+            self.events_heading.grid(row=0, column=0, sticky="ew")
 
-        event_card = ttk.Frame(
-            events_panel, style="EventCard.TFrame", padding=(14, 10)
-        )
-        event_card.grid(row=1, column=0, sticky="ew", pady=(10, 0))
-        event_card.columnconfigure(0, weight=1)
-        self.event_card = event_card
+            event_card = ttk.Frame(
+                events_panel, style="EventCard.TFrame", padding=(14, 10)
+            )
+            event_card.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+            event_card.columnconfigure(0, weight=1)
+            self.event_card = event_card
 
-        self.simulation_var = tk.StringVar(value="Chưa có sự kiện mô phỏng")
-        self.simulation_sign_var = tk.StringVar(value="—")
-        self.simulation_event_type_var = tk.StringVar(value="—")
-        self.simulation_action_var = tk.StringVar(value="Chưa có sự kiện")
-        self.detection_status_var = tk.StringVar(value="Chưa có kết quả nhận diện")
+            self.simulation_var = tk.StringVar(value="No simulation event")
+            self.simulation_sign_var = tk.StringVar(value="—")
+            self.simulation_event_type_var = tk.StringVar(value="—")
+            self.simulation_action_var = tk.StringVar(value="No event")
+            self.detection_status_var = tk.StringVar(value="No traffic signs detected")
 
-        # The standalone player already uses sidebar space for its vehicle panel.
-        standalone = self.vehicle_simulation is not None
-        self.detection_status_label = ttk.Label(
-            video_column if standalone else event_card,
-            textvariable=self.detection_status_var,
-            style="Status.TLabel" if standalone else "EventAction.TLabel",
-            wraplength=300, justify=tk.LEFT,
-        )
-        self.detection_status_label.grid(row=4 if standalone else 7, column=0, sticky="w", pady=(8, 0))
+            # The standalone player already uses sidebar space for its vehicle panel.
+            standalone = self.vehicle_simulation is not None
+            self.detection_status_label = ttk.Label(
+                video_column if standalone else event_card,
+                textvariable=self.detection_status_var,
+                style="Status.TLabel" if standalone else "EventAction.TLabel",
+                wraplength=300, justify=tk.LEFT,
+            )
+            self.detection_status_label.grid(row=4 if standalone else 7, column=0, sticky="w", pady=(8, 0))
+            self.raw_sign_panel = ttk.Frame(video_column if standalone else event_card,
+                                            style="App.TFrame" if standalone else "EventContent.TFrame")
+            self.raw_sign_panel.columnconfigure(1, weight=1)
+            self.raw_sign_image = ttk.Label(self.raw_sign_panel, style="EventImage.TLabel")
+            self.raw_sign_image.grid(row=0, column=0, sticky="nw", padx=(0, 4))
+            self.raw_sign_picker = ttk.Combobox(self.raw_sign_panel, state="readonly", width=15)
+            self.raw_sign_picker.grid(row=0, column=1, sticky="ew")
+            self.raw_sign_picker.bind("<<ComboboxSelected>>", self._select_raw_sign)
+            self._raw_detections: tuple[ClassifiedDetection, ...] = ()
 
-        ttk.Label(
-            event_card, text="Biển báo đã xác nhận gần nhất", style="EventField.TLabel"
-        ).grid(row=0, column=0, sticky="w")
-        sign_row = ttk.Frame(event_card, style="EventContent.TFrame")
-        sign_row.grid(row=1, column=0, sticky="ew", pady=(4, 8))
-        sign_row.columnconfigure(1, weight=1)
-        self.simulation_image_frame = ttk.Frame(
-            sign_row,
-            style="EventImage.TFrame",
-            width=self.SIMULATION_SIGN_IMAGE_SIZE[0],
-            height=self.SIMULATION_SIGN_IMAGE_SIZE[1],
-        )
-        self.simulation_image_frame.grid(
-            row=0, column=0, sticky="nw", padx=(0, 12)
-        )
-        self.simulation_image_frame.grid_propagate(False)
-        self.simulation_image_label = ttk.Label(
-            self.simulation_image_frame,
-            text="—",
-            style="EventImage.TLabel",
-            anchor=tk.CENTER,
-        )
-        self.simulation_image_label.grid(row=0, column=0, sticky="nsew")
-        self.simulation_sign_label = ttk.Label(
-            sign_row,
-            textvariable=self.simulation_sign_var,
-            style="EventSign.TLabel",
-            wraplength=300,
-            justify=tk.LEFT,
-        )
-        self.simulation_sign_label.grid(row=0, column=1, sticky="nw")
+            ttk.Label(
+                event_card, text="Last Confirmed Sign", style="EventField.TLabel"
+            ).grid(row=0, column=0, sticky="w")
+            sign_row = ttk.Frame(event_card, style="EventContent.TFrame")
+            sign_row.grid(row=1, column=0, sticky="ew", pady=(4, 8))
+            sign_row.columnconfigure(1, weight=1)
+            self.simulation_image_frame = ttk.Frame(
+                sign_row,
+                style="EventImage.TFrame",
+                width=self.SIMULATION_SIGN_IMAGE_SIZE[0],
+                height=self.SIMULATION_SIGN_IMAGE_SIZE[1],
+            )
+            self.simulation_image_frame.grid(
+                row=0, column=0, sticky="nw", padx=(0, 12)
+            )
+            self.simulation_image_frame.grid_propagate(False)
+            self.simulation_image_label = ttk.Label(
+                self.simulation_image_frame,
+                text="—",
+                style="EventImage.TLabel",
+                anchor=tk.CENTER,
+            )
+            self.simulation_image_label.grid(row=0, column=0, sticky="nsew")
+            self.simulation_sign_label = ttk.Label(
+                sign_row,
+                textvariable=self.simulation_sign_var,
+                style="EventSign.TLabel",
+                wraplength=300,
+                justify=tk.LEFT,
+            )
+            self.simulation_sign_label.grid(row=0, column=1, sticky="nw")
 
-        ttk.Label(
-            event_card, text="Event", style="EventField.TLabel"
-        ).grid(row=2, column=0, sticky="w")
-        self.simulation_event_type_label = ttk.Label(
-            event_card,
-            textvariable=self.simulation_event_type_var,
-            style="EventType.TLabel",
-            wraplength=300,
-            justify=tk.LEFT,
-        )
-        self.simulation_event_type_label.grid(
-            row=3, column=0, sticky="w", pady=(4, 8)
-        )
+            ttk.Label(
+                event_card, text="Event", style="EventField.TLabel"
+            ).grid(row=2, column=0, sticky="w")
+            self.simulation_event_type_label = ttk.Label(
+                event_card,
+                textvariable=self.simulation_event_type_var,
+                style="EventType.TLabel",
+                wraplength=300,
+                justify=tk.LEFT,
+            )
+            self.simulation_event_type_label.grid(
+                row=3, column=0, sticky="w", pady=(4, 8)
+            )
 
-        ttk.Separator(event_card, orient=tk.HORIZONTAL).grid(
-            row=4, column=0, sticky="ew", pady=(0, 8)
+            ttk.Separator(event_card, orient=tk.HORIZONTAL).grid(
+                row=4, column=0, sticky="ew", pady=(0, 8)
+            )
+            ttk.Label(
+                event_card, text="Confirmation", style="EventField.TLabel"
+            ).grid(row=5, column=0, sticky="w")
+            self.simulation_action_label = ttk.Label(
+                event_card,
+                textvariable=self.simulation_action_var,
+                style="EventAction.TLabel",
+                wraplength=300,
+                justify=tk.LEFT,
+            )
+            self.simulation_action_label.grid(
+                row=6, column=0, sticky="w", pady=(4, 0)
+            )
+            self.simulation_label = self.simulation_sign_label
+            events_panel.bind("<Configure>", self._resize_simulation_text)
+
+        self._history_list_session_id: str | None = None
+        self._history_photos: list[ImageTk.PhotoImage] = []
+        self._next_history_refresh = 0.0
+        if self._compact_video:
+            signs = ttk.Frame(sidebar, style="EventCard.TFrame", padding=10)
+            signs.grid(row=0, column=0, sticky="ew")
+            signs.columnconfigure(0, weight=1)
+            ttk.Label(signs, text="Current Detections", style="EventSign.TLabel").grid(sticky="w")
+            self.current_empty = ttk.Label(signs, text="No traffic signs detected", style="EventField.TLabel")
+            self.current_empty.grid(row=1, column=0, sticky="w", pady=(6, 0))
+            self._current_sign_classes: tuple[int, ...] = ()
+            self.current_signs = self._scrolling_sign_list(signs, 2, height=3)
+            self.current_signs.master.grid_remove()
+
+        history_panel = ttk.Frame(sidebar, style="EventCard.TFrame", padding=10)
+        history_row = 2 if parent is None else 1
+        sidebar.rowconfigure(history_row, weight=1)
+        history_panel.grid(row=history_row, column=0, sticky="nsew", pady=(8, 0))
+        history_panel.columnconfigure(0, weight=1)
+        history_panel.rowconfigure(2, weight=1)
+        self.history_panel = history_panel
+        ttk.Label(history_panel, text="Recognition History", style="EventSign.TLabel").grid(sticky="w")
+        self.history_session_picker = ttk.Combobox(history_panel, state="readonly", width=14)
+        self.history_session_picker.grid(row=1, column=0, sticky="ew", pady=(6, 5))
+        self.history_session_picker.bind("<<ComboboxSelected>>", self._select_history_session)
+        self.history_tree = self._scrolling_sign_list(history_panel, 2, height=4)
+        self.history_tree.bind("<<TreeviewSelect>>", self._select_history_entry)
+        self.history_overlay_button = ttk.Button(
+            history_panel, text="Detection Overlay", command=self._toggle_history_overlay,
+            style="Secondary.TButton",
         )
-        ttk.Label(
-            event_card, text="Đề xuất", style="EventField.TLabel"
-        ).grid(row=5, column=0, sticky="w")
-        self.simulation_action_label = ttk.Label(
-            event_card,
-            textvariable=self.simulation_action_var,
-            style="EventAction.TLabel",
-            wraplength=300,
-            justify=tk.LEFT,
-        )
-        self.simulation_action_label.grid(
-            row=6, column=0, sticky="w", pady=(4, 0)
-        )
-        self.simulation_label = self.simulation_sign_label
-        events_panel.bind("<Configure>", self._resize_simulation_text)
+        self.history_overlay_button.grid(row=3, column=0, sticky="ew", pady=(6, 0))
+        self.history_status_var = tk.StringVar(value="No recognition history")
+        ttk.Label(history_panel, textvariable=self.history_status_var,
+                  style="EventField.TLabel", wraplength=180).grid(row=4, column=0, sticky="w", pady=(4, 0))
 
         self.ai_status_var = tk.StringVar(value=self.inference.status)
         self.worker_status_var = tk.StringVar(value="YOLO: not started | CNN: not started")
@@ -341,7 +422,7 @@ class DesktopVideoPlayer:
         button_width = 11
         self.open_button = ttk.Button(
             controls,
-            text="Open video",
+            text="Open Video",
             command=self.open_video,
             style="Primary.TButton",
             width=button_width,
@@ -372,15 +453,38 @@ class DesktopVideoPlayer:
         )
         self.stop_button.pack(side=tk.LEFT)
 
-        self.status_var = tk.StringVar(value="Sẵn sàng")
+        self.status_var = tk.StringVar(value="Ready")
         self.status_label = ttk.Label(
             video_column,
             textvariable=self.status_var,
             anchor=tk.W,
             style="Status.TLabel",
         )
-        self.status_label.grid(row=3, column=0, sticky="ew")
+        if debug_seek:
+            self.status_label.grid(row=3, column=0, sticky="ew")
+        self.full_analysis_var = tk.BooleanVar(value=True)
+        self.analysis_progress = tk.StringVar(value="")
+        if debug_seek:
+            ttk.Label(video_column, textvariable=self.analysis_progress, style="Status.TLabel",
+                      wraplength=540).grid(row=4, column=0, sticky="w")
+        self._refresh_history_sessions()
+        self._refresh_controls()
         self._schedule_ai_poll()
+
+    @staticmethod
+    def _scrolling_sign_list(parent: tk.Misc, row: int, height: int) -> ttk.Treeview:
+        surface = ttk.Frame(parent, style="EventCard.TFrame")
+        surface.grid(row=row, column=0, sticky="nsew")
+        surface.columnconfigure(0, weight=1)
+        surface.rowconfigure(0, weight=1)
+        tree = ttk.Treeview(surface, show="tree", height=height, selectmode="browse",
+                            style="History.Treeview")
+        tree.column("#0", stretch=True, width=100, minwidth=75)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scrollbar = ttk.Scrollbar(surface, orient=tk.VERTICAL, command=tree.yview)
+        scrollbar.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=scrollbar.set)
+        return tree
 
     @classmethod
     def _configure_styles(cls, root: tk.Tk) -> None:
@@ -477,6 +581,21 @@ class DesktopVideoPlayer:
             font=(cls.UI_FONT, 10),
         )
         style.configure(
+            "History.Treeview",
+            background=colors["surface"],
+            fieldbackground=colors["surface"],
+            foreground=colors["text"],
+            rowheight=26,
+            font=(cls.UI_FONT, 9),
+            bordercolor=colors["border"],
+            borderwidth=1,
+        )
+        style.map(
+            "History.Treeview",
+            background=[("selected", colors["blue"])],
+            foreground=[("selected", colors["surface"])],
+        )
+        style.configure(
             "Horizontal.TScale",
             background=colors["window"],
             troughcolor="#DCE4EF",
@@ -532,6 +651,276 @@ class DesktopVideoPlayer:
         self.simulation_action_label.configure(wraplength=wraplength)
         self.detection_status_label.configure(wraplength=wraplength)
 
+    def _refresh_history_sessions(self) -> None:
+        try:
+            self._history_sessions = self._history_store.list_sessions()
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not load recognition history.")
+            self.history_status_var.set("Could not load recognition history")
+            return
+        labels = [
+            f"{Path(session.video_name).stem[:22]} · "
+            f"{datetime.fromisoformat(session.created_at).astimezone():%d/%m %H:%M}"
+            for session in self._history_sessions
+        ]
+        self.history_session_picker.configure(values=labels)
+        if self._history_session_id:
+            selected = next(
+                (index for index, item in enumerate(self._history_sessions)
+                 if item.session_id == self._history_session_id),
+                None,
+            )
+        else:
+            selected = 0 if self._history_sessions else None
+        if selected is None:
+            self.history_session_picker.set("")
+            self._history_entries = ()
+            self._history_list_session_id = None
+            self.history_tree.delete(*self.history_tree.get_children())
+            if not self._history_sessions:
+                self.history_status_var.set("No recognition history")
+            return
+        self.history_session_picker.current(selected)
+        self._show_history_entries(self._history_sessions[selected].session_id)
+
+    def _select_history_session(self, _event: tk.Event | None = None) -> None:
+        index = self.history_session_picker.current()
+        if 0 <= index < len(self._history_sessions):
+            self._show_history_entries(self._history_sessions[index].session_id)
+
+    def _show_history_entries(self, session_id: str) -> None:
+        try:
+            self._history_entries = self._history_store.list_entries(session_id)
+        except (OSError, sqlite3.Error):
+            logger.exception("Could not read recognition entries for %s.", session_id)
+            self.history_status_var.set("Could not load recognition history")
+            return
+        self._history_list_session_id = session_id
+        self.history_tree.delete(*self.history_tree.get_children())
+        self._history_photos.clear()
+        self._history_selected_index = None
+        self._history_overlay = False
+        self.history_overlay_button.configure(text="Detection Overlay")
+        for entry in self._history_entries:
+            seconds = int(entry.timestamp_ms / 1000)
+            minutes, seconds = divmod(seconds, 60)
+            timestamp = f"{minutes:02d}:{seconds:02d}.{int(entry.timestamp_ms % 1000 / 100)}"
+            options = {}
+            if entry.thumbnail:
+                try:
+                    with Image.open(BytesIO(entry.thumbnail)) as thumbnail:
+                        photo = ImageTk.PhotoImage(thumbnail, master=self.root)
+                except (OSError, ValueError, tk.TclError):
+                    logger.warning("Could not display a saved recognition thumbnail.")
+                else:
+                    self._history_photos.append(photo)
+                    options["image"] = photo
+            self.history_tree.insert("", tk.END, iid=str(entry.entry_id),
+                                     text=f"{timestamp}  {entry.class_name_vi}", **options)
+        self.history_status_var.set("" if self._history_entries else "No detections saved in this session")
+        self._refresh_controls()
+
+    def _start_history_session(self, path: Path) -> None:
+        try:
+            session = self._history_store.start_session(path)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            logger.exception("Could not create recognition history for %s.", path)
+            self._history_session_id = None
+            self.history_status_var.set("Could not save recognition history")
+            messagebox.showerror(
+                "Recognition History",
+                f"Could not create recognition history:\n{exc}",
+                parent=self.root,
+            )
+            return
+        self._history_session_id = session.session_id
+        self._history_review_session_id = None
+        self._history_reviewing = False
+        self._history_record_keys.clear()
+        self._history_recorded_frame_ids.clear()
+        self._history_frames.clear()
+        self._history_tracker.reset()
+        self._refresh_history_sessions()
+
+    def _open_history_session(self, session_id: str) -> bool:
+        try:
+            session = self._history_store.get_session(session_id)
+        except sqlite3.Error:
+            logger.exception("Could not load recognition history session %s.", session_id)
+            self.history_status_var.set("Could not load recognition history")
+            return False
+        if session is None:
+            self.history_status_var.set("Recognition history session is unavailable")
+            return False
+
+        video_path = Path(session.video_path)
+        try:
+            matches = video_path.is_file() and video_fingerprint(video_path) == session.fingerprint
+        except OSError:
+            matches = False
+        if not matches:
+            selected = filedialog.askopenfilename(
+                title="Locate the original video for this history session",
+                filetypes=(("Supported videos", "*.mp4 *.avi"),),
+            )
+            if not selected:
+                return False
+            video_path = Path(selected)
+            try:
+                if video_fingerprint(video_path) != session.fingerprint:
+                    messagebox.showerror(
+                        "Video identity mismatch",
+                        "The selected file does not match the video used for this history session.",
+                        parent=self.root,
+                    )
+                    return False
+                self._history_store.relink_session(session_id, video_path)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                logger.exception("Could not relink recognition history session %s.", session_id)
+                messagebox.showerror("Recognition History", str(exc), parent=self.root)
+                return False
+
+        self._history_reviewing = True
+        self._history_session_id = None
+        self._history_review_session_id = session_id
+        self._history_tracker.reset()
+        self._history_frames.clear()
+        self._cancel_scheduled_frame()
+        self._alerts.suspend()
+        self._finish_full_segment("history_review")
+        self._full_mode = False
+        current_path = self.controller.path
+        same_loaded_video = (
+            current_path is not None
+            and current_path.resolve() == video_path.resolve()
+            and self.controller.state in {PlaybackState.PLAYING, PlaybackState.PAUSED}
+        )
+        try:
+            if same_loaded_video:
+                if self.controller.state is PlaybackState.PLAYING:
+                    self.controller.pause()
+                frame = self._current_display_frame
+                frame_index = self._displayed_frame_id
+                timestamp_ms = self._displayed_timestamp_ms
+            else:
+                frame = self.controller.start(video_path)
+                self.controller.pause()
+                frame_index = 0
+                timestamp_ms = 0.0
+        except (PlaybackStateError, VideoReaderError) as exc:
+            logger.exception("Could not open video for history session %s.", session_id)
+            messagebox.showerror("Cannot open history video", str(exc), parent=self.root)
+            return False
+
+        if frame is None or frame_index is None or timestamp_ms is None:
+            self.history_status_var.set("Open a history item to display its video frame")
+        else:
+            self._source_eof = False
+            self._render_history_frame(
+                frame, frame_index, timestamp_ms, None
+            )
+        self._refresh_controls()
+        return True
+
+    def _select_history_entry(self, _event: tk.Event | None = None) -> None:
+        selected = self.history_tree.selection()
+        if not selected:
+            return
+        entry_id = int(selected[0])
+        index = next(
+            (i for i, entry in enumerate(self._history_entries) if entry.entry_id == entry_id),
+            None,
+        )
+        if index is not None:
+            self._review_history_entry(index)
+
+    def _review_history_entry(self, index: int) -> None:
+        if not 0 <= index < len(self._history_entries):
+            return
+        entry = self._history_entries[index]
+        if self._history_review_session_id != entry.session_id:
+            if not self._open_history_session(entry.session_id):
+                return
+
+        self._cancel_scheduled_frame()
+        if self.controller.state is PlaybackState.PLAYING:
+            self.controller.pause()
+        self._alerts.suspend()
+        try:
+            frame = self.controller.seek_exact(entry.representative_frame_index)
+        except (PlaybackStateError, VideoReaderError) as exc:
+            logger.exception(
+                "Could not decode historical frame %s for entry %s.",
+                entry.representative_frame_index,
+                entry.entry_id,
+            )
+            messagebox.showerror("Historical frame unavailable", str(exc), parent=self.root)
+            return
+        actual_index = self.controller.frame_index - 1
+        if actual_index != entry.representative_frame_index:
+            messagebox.showerror(
+                "Historical frame mismatch",
+                f"Requested frame {entry.representative_frame_index}, decoded frame {actual_index}.",
+                parent=self.root,
+            )
+            return
+        self._history_selected_index = index
+        self._history_overlay = True
+        self.history_overlay_button.configure(text="Original View")
+        self._render_history_frame(
+            frame, actual_index, entry.timestamp_ms, entry
+        )
+        self._update_position()
+        self._set_status(f"Reviewing saved recognition at frame {actual_index}.")
+
+    def _render_history_frame(
+        self,
+        frame: np.ndarray,
+        frame_index: int,
+        timestamp_ms: float,
+        entry: RecognitionHistoryEntry | None,
+    ) -> None:
+        height, width = frame.shape[:2]
+        snapshot = DisplayFrame(
+            self.inference.session_id, frame_index, timestamp_ms,
+            width, height, frame,
+        )
+        self._history_review_snapshot = snapshot
+        if self._compact_video:
+            self._show_current_signs((entry.class_id,) if entry is not None else ())
+        self._displayed_session_id = snapshot.session_id
+        self._displayed_frame_id = snapshot.frame_id
+        self._displayed_timestamp_ms = snapshot.timestamp_ms
+        self._current_display_frame = frame
+        self._current_source_size = (width, height)
+        self._presented_image = Image.fromarray(
+            cv2.cvtColor(
+                recognition_overlay(frame, entry)
+                if entry is not None and self._history_overlay else frame,
+                cv2.COLOR_BGR2RGB,
+            )
+        )
+        self._resize_video_view()
+
+    def _toggle_history_overlay(self) -> None:
+        snapshot = self._history_review_snapshot
+        if snapshot is None or self._history_selected_index is None:
+            return
+        self._history_overlay = not self._history_overlay
+        entry = (
+            self._history_entries[self._history_selected_index]
+            if self._history_selected_index is not None
+            and 0 <= self._history_selected_index < len(self._history_entries)
+            else None
+        )
+        self.history_overlay_button.configure(
+            text="Original View" if self._history_overlay else "Detection Overlay"
+        )
+        self._render_history_frame(
+            snapshot.image, snapshot.frame_id, snapshot.timestamp_ms,
+            entry,
+        )
+
     def open_video(self) -> None:
         selected = filedialog.askopenfilename(
             title="Select a video",
@@ -545,6 +934,7 @@ class DesktopVideoPlayer:
             return
 
         logger.info("Loading video %s.", Path(selected).name)
+        self._history_reviewing = False
         self._cancel_scheduled_frame()
         self._clear_frame()
         try:
@@ -570,6 +960,9 @@ class DesktopVideoPlayer:
             self.vehicle_simulation.live.pause()
             self.vehicle_simulation.refresh()
         self._alerts.suspend()
+        if self._full_mode:
+            self._set_status("Paused.")
+            return
         if (
             self._displayed_frame_id is not None
             and self.controller.frame_count is not None
@@ -606,7 +999,24 @@ class DesktopVideoPlayer:
         self._refresh_controls()
 
     def resume_video(self) -> None:
+        reviewing = self._history_reviewing
         self.controller.resume()
+        if reviewing and self.controller.path is not None:
+            self._start_history_session(self.controller.path)
+            self._invalidate_ai("resume", preserve_alerts=True)
+            self._simulation.begin(self.inference.session_id)
+            self._full_mode = True
+            self._frame_interval = 1.0 / self.controller.fps
+            self._next_frame_time = time.perf_counter()
+            try:
+                self._full = FullAnalysis(self._analysis_directory, self.controller.path.name,
+                                          self.controller.frame_index)
+            except OSError as exc:
+                self._fail_full_analysis(exc)
+                return
+        if self._full_mode:
+            self._set_status("Playing.")
+            return
         snapshot = self._current_snapshot()
         if self.vehicle_simulation is not None:
             live = self.vehicle_simulation.live
@@ -628,6 +1038,7 @@ class DesktopVideoPlayer:
 
     def replay_video(self) -> None:
         self._cancel_scheduled_frame()
+        self._history_reviewing = False
         try:
             frame = self.controller.replay()
         except (PlaybackStateError, VideoReaderError) as exc:
@@ -662,12 +1073,19 @@ class DesktopVideoPlayer:
         if previous_state is PlaybackState.PLAYING:
             self._cancel_scheduled_frame()
 
+        if self._history_reviewing:
+            self._history_reviewing = False
+            self._full_mode = True
+            self._frame_interval = 1.0 / self.controller.fps
         try:
             frame = self.controller.seek(requested_index)
         except (PlaybackStateError, VideoReaderError) as exc:
             self._seeking_drag = False
             self._set_status(str(exc))
             messagebox.showerror("Cannot seek video", str(exc), parent=self.root)
+            if self._full_mode:
+                self.stop_video()
+                return
             if previous_state is PlaybackState.PLAYING:
                 self._next_frame_time = time.perf_counter() + self._frame_interval
                 self._schedule_next_frame()
@@ -677,6 +1095,13 @@ class DesktopVideoPlayer:
         actual_index = self.controller.frame_index - 1
         self.seek_var.set(actual_index)
         self._source_eof = False
+        if self._full_mode:
+            self._clear_frame()
+            self._start_full_segment(frame, actual_index)
+            if self._full is not None:
+                self._full.preview_while_paused = self.controller.state is PlaybackState.PAUSED
+                self._set_status("Paused." if self._full.preview_while_paused else "Playing.")
+            return
         self._set_overlay_buffer_depth()
         try:
             self._queue_frame(frame, actual_index, display_immediately=True)
@@ -706,6 +1131,9 @@ class DesktopVideoPlayer:
     def stop_video(self) -> None:
         self._cancel_scheduled_frame()
         self.controller.stop()
+        self._history_reviewing = False
+        self._history_review_snapshot = None
+        self._history_selected_index = None
         self._clear_frame()
         self._set_status("Stopped. Ready to open a video.")
 
@@ -725,6 +1153,18 @@ class DesktopVideoPlayer:
         self._cancel_ai_poll()
         self._pending_immediate_frame = None
         self._waiting_for_workers = False
+        if self._full is not None and self._full.submitted and self._full.result is None:
+            pending = self.inference.poll_result()
+            if pending is not None:
+                try:
+                    self._accept_full_result(pending)
+                except (OSError, FrameDisplayError) as exc:
+                    self._fail_full_analysis(exc)
+            if self._full is not None and self._full.result is None:
+                self._full.interrupted += 1
+                self._full.submitted = False
+                logger.info("Inference interrupted by tab switch for frame %s; retained for Resume.",
+                            self._full.frame.frame_id)
         self.inference.invalidate("video tab hidden")
         self._simulation.rebind(self.inference.session_id)
 
@@ -738,7 +1178,8 @@ class DesktopVideoPlayer:
         self._disposed = True
         self._cancel_scheduled_frame()
         self._cancel_ai_poll()
-        self.controller.stop()
+        self.controller.close()
+        self._finish_full_segment("close")
         self._simulation_publisher.close()
         self._alerts.close()
         if self._owns_inference:
@@ -758,6 +1199,8 @@ class DesktopVideoPlayer:
             self.root.after(25, self._close_after_export, deadline)
 
     def _schedule_next_frame(self) -> None:
+        if self._full_mode:
+            return
         is_playing = self.controller.state is PlaybackState.PLAYING
         draining = self._source_eof and bool(self._frame_buffer)
         if self._after_id is not None or self._waiting_for_workers or not (is_playing or draining):
@@ -835,7 +1278,7 @@ class DesktopVideoPlayer:
         try:
             overlays = (
                 self._tracker.update(snapshot, detections)
-                if self.controller.state is PlaybackState.PLAYING else detections
+                if not self._full_mode and self.controller.state is PlaybackState.PLAYING else detections
             )
             display_frame = (
                 draw_overlay(
@@ -868,7 +1311,7 @@ class DesktopVideoPlayer:
         ):
             self._alerts.observe(snapshot, detections)
         elif (
-            detections and self.controller.state is PlaybackState.PAUSED
+            not self._full_mode and detections and self.controller.state is PlaybackState.PAUSED
             and snapshot.session_id == self.inference.session_id
         ):
             self._show_detection_status(snapshot, detections)
@@ -941,7 +1384,16 @@ class DesktopVideoPlayer:
         )
 
     def _begin_playback(self, frame: np.ndarray, status: str) -> None:
+        self._full_mode = self._compact_video or self.full_analysis_var.get()
         self._frame_interval = 1.0 / self.controller.fps
+        if self._full_mode:
+            self._clear_frame()
+            self._next_frame_time = time.perf_counter()
+            self._start_full_segment(frame, 0)
+            if self._full is not None:
+                self._set_status(status)
+            return
+        self.analysis_progress.set("Normal playback (may skip analysis frames)")
         self._start_clock()
         self._source_eof = False
         self._set_overlay_buffer_depth()
@@ -966,6 +1418,230 @@ class DesktopVideoPlayer:
             0, math.floor(self.display_buffer_ms * fps / 1000.0)
         )
 
+    def _start_full_segment(self, image: np.ndarray, frame_id: int) -> None:
+        try:
+            self._full = FullAnalysis(self._analysis_directory, self.controller.path.name, frame_id)
+            self._queue_full_frame(image, frame_id)
+            self.analysis_progress.set("Full Analysis: waiting for the first frame")
+        except OSError as exc:
+            self._fail_full_analysis(exc)
+
+    def _queue_full_frame(self, image: np.ndarray, frame_id: int) -> None:
+        height, width = image.shape[:2]
+        self._full.frame = DisplayFrame(self.inference.session_id, frame_id,
+                                       frame_id / self.controller.fps * 1000,
+                                       width, height, image)
+        self._full.decoded += 1
+
+    def _accept_full_result(self, result: InferenceResult) -> None:
+        analysis = self._full
+        frame = analysis.frame
+        if frame is None or analysis.result is not None or overlay_rejection_reason(
+            result, frame.session_id, frame.frame_id, frame.timestamp_ms,
+            result.completed_monotonic, math.inf,
+        ):
+            raise FrameDisplayError(f"Unexpected analysis result for frame {result.frame_id}.")
+        self._record_history_result(result, frame)
+        analysis.accept(result)
+
+    def _record_history_result(
+        self, result: InferenceResult, frame: DisplayFrame | None
+    ) -> None:
+        session_id = getattr(self, "_history_session_id", None)
+        if (
+            session_id is None
+            or getattr(self, "_history_reviewing", False)
+            or not result.detections
+            or result.frame_id in getattr(self, "_history_recorded_frame_ids", set())
+        ):
+            return
+
+        track_by_index: dict[int, int] = {}
+        if frame is not None and frame.session_id == result.session_id:
+            for index, _, track_id in self._history_tracker.observe(
+                frame, result.detections
+            ):
+                track_by_index[index] = track_id
+
+        frame_saved = False
+        for index, detection in enumerate(result.detections):
+            track_id = track_by_index.get(index)
+            try:
+                thumbnail = None
+                if frame is not None:
+                    height, width = frame.image.shape[:2]
+                    scale = (width / frame.source_width, height / frame.source_height) * 2
+                    box = clip_bbox(tuple(a * b for a, b in zip(detection.bbox, scale)), width, height)
+                    if box is not None:
+                        x1, y1, x2, y2 = box
+                        crop = cv2.resize(frame.image[y1:y2, x1:x2], (26, 26), interpolation=cv2.INTER_AREA)
+                        encoded, data = cv2.imencode(".png", crop)
+                        if encoded:
+                            thumbnail = data.tobytes()
+                saved = self._history_store.record_detection(
+                    session_id,
+                    detection,
+                    result.frame_id,
+                    result.timestamp_ms,
+                    track_id,
+                    index,
+                    thumbnail,
+                )
+            except (OSError, sqlite3.Error, ValueError, cv2.error) as exc:
+                logger.exception(
+                    "Could not save recognition for session %s frame %s.",
+                    session_id,
+                    result.frame_id,
+                )
+                self.history_status_var.set(
+                    f"History write failed: {type(exc).__name__}"
+                )
+                return
+            if not saved:
+                continue
+            frame_saved = True
+            key = (
+                f"track:{track_id}"
+                if track_id is not None
+                else f"frame:{result.frame_id}:detection:{index}"
+            )
+            self._history_record_keys.add(key)
+
+        if frame_saved:
+            self._history_recorded_frame_ids.add(result.frame_id)
+            if self._history_list_session_id == session_id and time.monotonic() >= self._next_history_refresh:
+                self._next_history_refresh = time.monotonic() + 0.8
+                self._show_history_entries(session_id)
+
+    def _poll_full_analysis(self) -> None:
+        analysis = self._full
+        if analysis is None:
+            return
+        try:
+            status = self.inference.status
+            if status.startswith("AI Error:"):
+                raise FrameDisplayError(status)
+            if analysis.submitted and analysis.result is None:
+                result = self.inference.poll_result()
+                if result is not None:
+                    self._accept_full_result(result)
+            playing = self.controller.state is PlaybackState.PLAYING
+            if not playing and not analysis.preview_while_paused:
+                return
+            if analysis.frame is None and time.perf_counter() >= self._next_frame_time:
+                ready, image = self.controller.poll_sequential_frame()
+                if ready and image is None:
+                    early = self.controller.frame_count and self.controller.frame_index < self.controller.frame_count
+                    self._finish_full_segment("early_eof" if early else "eof")
+                    if early:
+                        self.analysis_progress.set(self.analysis_progress.get() + " | Video ended early")
+                    if self._history_list_session_id == self._history_session_id and self._history_session_id:
+                        self._show_history_entries(self._history_session_id)
+                    self._simulation.finish()
+                    self._alerts.complete()
+                    if self.vehicle_simulation is not None:
+                        self.vehicle_simulation.live.finish()
+                        self.vehicle_simulation.refresh()
+                    self._set_status("Video playback completed.")
+                    return
+                if ready:
+                    self._queue_full_frame(image, self.controller.frame_index - 1)
+            if analysis.result is not None:
+                frame = replace(analysis.frame, session_id=self.inference.session_id,
+                                image=self._resize_for_display(analysis.frame.image))
+                detections = analysis.result.detections
+                self._display_frame(frame, detections)
+                self._show_raw_signs(frame, detections)
+                self._last_overlay_latency_ms = (time.perf_counter() - analysis.result.submitted_monotonic)*1000
+                analysis.displayed += 1
+                analysis.frame = analysis.result = None
+                analysis.submitted = analysis.preview_while_paused = False
+                self._next_frame_time = time.perf_counter() + self._frame_interval
+            elif analysis.frame is not None and not analysis.submitted and self._workers_finished_loading():
+                if analysis.frame.session_id != self.inference.session_id:
+                    analysis.frame = replace(analysis.frame, session_id=self.inference.session_id)
+                frame = analysis.frame
+                analysis.submitted = self.inference.submit(
+                    frame.image, frame.frame_id, frame.timestamp_ms, copy_frame=False, replace_pending=False,
+                )
+                if analysis.submitted:
+                    analysis.sent += 1
+            total = self.controller.frame_count
+            message = (f"Full Analysis: {analysis.analyzed}/{analysis.decoded} decoded frames analyzed"
+                       f" | Display: {self._display_fps():.1f} FPS")
+            if total:
+                message += f" | Position: {self.controller.frame_index}/{total}"
+            if self.analysis_progress.get() != message:
+                self.analysis_progress.set(message)
+        except (OSError, FrameDisplayError, PlaybackStateError, VideoReaderError, cv2.error) as exc:
+            self._fail_full_analysis(exc)
+
+    def _finish_full_segment(self, reason: str) -> None:
+        analysis, self._full = self._full, None
+        if analysis is None:
+            return
+        try:
+            analysis.finish(reason)
+        except OSError:
+            logger.exception("Could not save full-analysis results to %s.", analysis.path)
+            self.analysis_progress.set("Could not save the analysis log")
+            return
+        logger.info("Full analysis %s: decoded=%s submitted=%s analyzed=%s displayed=%s log=%s",
+                    reason, analysis.decoded, analysis.sent, analysis.analyzed, analysis.displayed, analysis.path)
+        self.analysis_progress.set(
+            f"Full Analysis: {analysis.analyzed}/{analysis.decoded} frames | "
+            f"{analysis.yolo} detections | {analysis.cnn} classifications"
+        )
+
+    def _fail_full_analysis(self, error: Exception) -> None:
+        logger.error("Full analysis stopped: %s", error)
+        self._finish_full_segment("error")
+        self.controller.stop()
+        self._set_status("Could not analyze video.")
+        self.analysis_progress.set(f"Analysis stopped: {error}")
+
+    def _show_current_signs(self, class_ids: tuple[int, ...]) -> None:
+        if class_ids == self._current_sign_classes:
+            return
+        self._current_sign_classes = class_ids
+        self.current_signs.delete(*self.current_signs.get_children())
+        if not class_ids:
+            self.current_signs.master.grid_remove()
+            self.current_empty.grid()
+            return
+        self.current_empty.grid_remove()
+        self.current_signs.master.grid()
+        self.current_signs.configure(height=min(3, len(class_ids)))
+        for class_id in class_ids:
+            image = self._sign_photo(class_id, size=26)
+            options = {"image": image} if image is not None else {}
+            self.current_signs.insert("", tk.END, text=VIETNAMESE_CLASSES[class_id], **options)
+
+    def _show_raw_signs(self, frame: DisplayFrame, detections: tuple[ClassifiedDetection, ...]) -> None:
+        if self._compact_video:
+            self._show_current_signs(tuple(d.cnn_class_id for d in detections))
+            return
+        self._raw_detections = detections
+        summary = f"Frame {frame.frame_id} | Signs detected: {len(detections)}"
+        self.detection_status_var.set(summary)
+        if detections:
+            self.raw_sign_picker.configure(values=[
+                f"{index}. {VIETNAMESE_CLASSES[d.cnn_class_id]}"
+                for index, d in enumerate(detections, 1)
+            ])
+            self.raw_sign_panel.grid(row=5 if self.vehicle_simulation is not None else 8,
+                                     column=0, sticky="ew", pady=(3, 0))
+            self.raw_sign_picker.current(0)
+            self._select_raw_sign()
+        else:
+            self.raw_sign_panel.grid_remove()
+
+    def _select_raw_sign(self, _event: tk.Event | None = None) -> None:
+        index = self.raw_sign_picker.current()
+        if 0 <= index < len(self._raw_detections):
+            photo = self._sign_photo(self._raw_detections[index].cnn_class_id)
+            self.raw_sign_image.configure(image=photo or "", text="" if photo else "—")
+
     def _queue_frame(
         self,
         frame: np.ndarray,
@@ -987,6 +1663,11 @@ class DesktopVideoPlayer:
             source_height=height,
             image=display_image,
         )
+        history_frames = getattr(self, "_history_frames", None)
+        if history_frames is not None:
+            history_frames[frame_id] = snapshot
+            while len(history_frames) > 32:
+                history_frames.pop(next(iter(history_frames)))
         if display_immediately:
             self._overlay_status = None
             self._waiting_for_workers = analyze and not self._workers_finished_loading()
@@ -1093,7 +1774,22 @@ class DesktopVideoPlayer:
         self._refresh_controls()
 
     def _handle_playback_event(self, event: object) -> None:
+        if self._full is not None:
+            reason = event.event_type.value if isinstance(event, PlaybackEvent) else "interrupted"
+            self._finish_full_segment(reason)
         self._invalidate_ai(event, preserve_alerts=self._pause_rewind)
+        if (
+            isinstance(event, PlaybackEvent)
+            and event.event_type in {
+                PlaybackEventType.OPEN_NEW_VIDEO,
+                PlaybackEventType.REPLAY,
+                PlaybackEventType.SEEK,
+            }
+            and not self._pause_rewind
+            and not getattr(self, "_history_reviewing", False)
+            and self.controller.path is not None
+        ):
+            self._start_history_session(self.controller.path)
 
     def _invalidate_ai(self, reason: object, *, preserve_alerts: bool = False) -> None:
         self.inference.invalidate(reason)
@@ -1132,6 +1828,11 @@ class DesktopVideoPlayer:
     def _observe_simulation_event(self, frame, track) -> None:
         event = self._simulation.observe(frame, track)
         if event is not None:
+            if self._full is not None:
+                if event.decision_status == "confirmed":
+                    self._full.confirmed += 1
+                else:
+                    self._full.withheld += 1
             if self.vehicle_simulation is not None and self.vehicle_simulation.live.accept(event):
                 logger.debug("Vehicle applied %s at frame %s (%s).",
                              event.event_type, event.source_frame_id,
@@ -1145,11 +1846,11 @@ class DesktopVideoPlayer:
                 event.decision_status,
             )
             formatted = self._format_simulation_event(event)
-            if formatted is not None:
+            if not self._compact_video and formatted is not None:
                 self.simulation_var.set(formatted)
                 self.simulation_sign_var.set(event.class_name_vi)
                 self.simulation_event_type_var.set(event.event_type)
-                self.simulation_action_var.set(event.suggested_action)
+                self.simulation_action_var.set("Confirmed")
                 self._set_simulation_sign_image(event.class_id)
 
     def _show_detection_status(
@@ -1158,26 +1859,28 @@ class DesktopVideoPlayer:
         detections: tuple[ClassifiedDetection, ...],
         tracks: list[AlertTrack] | None = None,
     ) -> None:
+        if self._compact_video or self._full_mode:
+            return  # Raw results are refreshed once per presented analysis frame.
         if tracks is None:
             entries = [
-                (d.cnn_class_id, "Không đủ điều kiện" if d.speech_veto else "Chưa xác nhận")
+                (d.cnn_class_id, "Ineligible" if d.speech_veto else "Unconfirmed")
                 for d in detections
             ]
-            title = "Nhận diện khi dừng"
+            title = "Paused Frame Detections"
         else:
             entries = [
                 (
                     track.votes[-1][1] if track.votes and track.votes[-1][0] == frame.timestamp_ms else None,
-                    "Không đủ điều kiện" if track.speech_block else
-                    "Đang chờ xác nhận" if track.confirmed is None else "Đủ điều kiện",
+                    "Ineligible" if track.speech_block else
+                    "Awaiting confirmation" if track.confirmed is None else "Eligible",
                 )
                 for track in tracks
             ]
-            title = "Nhận diện gần nhất"
-        labels = [f"{VIETNAMESE_CLASSES.get(label, 'Chưa phân loại')} · {status}"
+            title = "Latest Detections"
+        labels = [f"{VIETNAMESE_CLASSES.get(label, 'Unclassified')} · {status}"
                   for label, status in entries[:3]]
         if len(entries) > 3:
-            labels.append(f"+{len(entries) - 3} biển báo")
+            labels.append(f"+{len(entries) - 3} more signs")
         if labels:
             self.detection_status_var.set(
                 "\n".join([f"{title} ({frame.timestamp_ms / 1000:.3f} s)", *labels])
@@ -1192,23 +1895,23 @@ class DesktopVideoPlayer:
         ):
             return None
         return (
-            f"Biển báo: {event.class_name_vi}\n\n"
+            f"Sign: {event.class_name_vi}\n\n"
             f"Event: {event.event_type}\n\n"
-            f"Đề xuất: {event.suggested_action}"
+            "Confirmation: Confirmed"
         )
 
-    def _set_simulation_sign_image(self, class_id: int | None) -> None:
+    def _sign_photo(self, class_id: int | None, size: int = 80) -> ImageTk.PhotoImage | None:
         if class_id is None:
             photo = None
-        elif class_id in self._simulation_image_cache:
-            photo = self._simulation_image_cache[class_id]
+        elif (key := class_id if size == 80 else (class_id, size)) in self._simulation_image_cache:
+            photo = self._simulation_image_cache[key]
         else:
             image_path = self._simulation_image_directory / f"{class_id}.png"
             try:
                 with Image.open(image_path) as source:
                     image = source.convert("RGBA")
                 image.thumbnail(
-                    self.SIMULATION_SIGN_IMAGE_SIZE, Image.Resampling.LANCZOS
+                    (size, size), Image.Resampling.LANCZOS
                 )
                 photo = ImageTk.PhotoImage(image, master=self.root)
             except (OSError, ValueError, tk.TclError) as exc:
@@ -1218,8 +1921,11 @@ class DesktopVideoPlayer:
                     exc,
                 )
                 photo = None
-            self._simulation_image_cache[class_id] = photo
+            self._simulation_image_cache[key] = photo
+        return photo
 
+    def _set_simulation_sign_image(self, class_id: int | None) -> None:
+        photo = self._sign_photo(class_id)
         self._active_simulation_image = photo
         self.simulation_image_label.configure(
             image=photo if photo is not None else "",
@@ -1228,11 +1934,17 @@ class DesktopVideoPlayer:
         self.simulation_image_label.image = photo
 
     def _clear_simulation_panel(self) -> None:
-        self.simulation_var.set("Chưa có sự kiện mô phỏng")
+        if self._compact_video:
+            self._show_current_signs(())
+            return
+        self.simulation_var.set("No simulation event")
         self.simulation_sign_var.set("—")
         self.simulation_event_type_var.set("—")
-        self.simulation_action_var.set("Chưa có sự kiện")
-        self.detection_status_var.set("Chưa có kết quả nhận diện")
+        self.simulation_action_var.set("No event")
+        self.detection_status_var.set("No traffic signs detected")
+        if self._full_mode:
+            self.raw_sign_panel.grid_remove()
+            self._raw_detections = ()
         self._set_simulation_sign_image(None)
 
     def _clear_simulation_session(self) -> None:
@@ -1255,6 +1967,10 @@ class DesktopVideoPlayer:
 
     def _poll_ai_results(self) -> None:
         self._ai_poll_after_id = None
+        if self._full_mode:
+            self._poll_full_analysis()
+            self._schedule_ai_poll()
+            return
         if self._waiting_for_workers and self._workers_finished_loading():
             self._waiting_for_workers = False
             pending = self._pending_immediate_frame
@@ -1300,6 +2016,8 @@ class DesktopVideoPlayer:
         return all(details["state"] == "ready" for details in self.inference.worker_status.values())
 
     def _handle_inference_result(self, result: InferenceResult) -> None:
+        if getattr(self, "_history_reviewing", False):
+            return
         if result.session_id != self.inference.session_id:
             self._log_overlay_drop(
                 result,
@@ -1307,6 +2025,8 @@ class DesktopVideoPlayer:
             )
             return
 
+        history_frames = getattr(self, "_history_frames", {})
+        self._record_history_result(result, history_frames.get(result.frame_id))
         outcome = "Detection Found" if result.detections else "No Detection"
         self._last_analysis_status = f"{outcome} (frame {result.frame_id})"
         buffered = next(
@@ -1446,29 +2166,31 @@ class DesktopVideoPlayer:
     @staticmethod
     def _user_status(message: str) -> str:
         normalized = message.casefold()
+        if "reviewing saved recognition" in normalized:
+            return "Reviewing saved detections"
         if "ai error" in normalized or "worker failed" in normalized:
-            return "Không thể khởi động hệ thống nhận diện. Vui lòng kiểm tra nhật ký lỗi."
+            return "Traffic sign recognition is unavailable. Check the application log."
         if "loading models" in normalized:
-            return "Đang tải mô hình..."
-        if "ready to open" in normalized or normalized == "sẵn sàng":
-            return "Sẵn sàng"
+            return "Loading AI Models"
+        if "ready to open" in normalized or normalized == "ready":
+            return "Ready"
         if "pause" in normalized:
-            return "Đã tạm dừng"
+            return "Paused"
         if "stop" in normalized or "stopped" in normalized:
-            return "Đã dừng"
+            return "Stopped"
         if "completed" in normalized or "ended" in normalized:
-            return "Video đã kết thúc"
+            return "Video ended"
         if "playing" in normalized:
-            return "Đang phát video"
+            return "Playing"
         if "detection found" in normalized or "ai processing" in normalized:
-            return "Đang phân tích biển báo..."
+            return "Analyzing traffic signs"
         if "no detection" in normalized:
-            return "Đang phát video"
+            return "Playing"
         if "invalid" in normalized or "error" in normalized or "could not" in normalized:
-            return "Không thể xử lý video. Vui lòng kiểm tra nhật ký lỗi."
+            return "Could not process the video. Check the application log."
         if "loading" in normalized:
-            return "Đang tải..."
-        return "Đang xử lý video..."
+            return "Loading"
+        return "Processing video"
 
     def _set_status(self, message: str) -> None:
         self.status_var.set(self._user_status(message))
@@ -1532,6 +2254,10 @@ class DesktopVideoPlayer:
         seek_state = tk.NORMAL if can_seek else tk.DISABLED
         self.seek_button.configure(state=seek_state)
         self.seek_entry.configure(state=seek_state)
+        if hasattr(self, "history_overlay_button"):
+            self.history_overlay_button.configure(
+                state=tk.NORMAL if self._history_selected_index is not None else tk.DISABLED
+            )
         self._update_position()
 
     def _update_position(self) -> None:

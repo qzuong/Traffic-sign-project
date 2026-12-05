@@ -220,11 +220,11 @@ class SimulationUiTests(unittest.TestCase):
         try:
             alerts.observe(frame(100), (SIGN, blocked))
             pending = self.player.detection_status_var.set.call_args.args[0]
-            self.assertIn("Nhường đường · Đang chờ xác nhận", pending)
-            self.assertIn("Đi thẳng · Không đủ điều kiện", pending)
+            self.assertIn("Nhường đường · Awaiting confirmation", pending)
+            self.assertIn("Đi thẳng · Ineligible", pending)
             self.player.simulation_sign_var.set.assert_not_called()
             alerts.observe(frame(200), (SIGN, blocked))
-            self.assertIn("Nhường đường · Đủ điều kiện",
+            self.assertIn("Nhường đường · Eligible",
                           self.player.detection_status_var.set.call_args.args[0])
             self.player.simulation_event_type_var.set.assert_called_once_with("YIELD_SIGN")
             records = self.player._simulation.publisher.publish_simulation_event.call_args_list
@@ -237,7 +237,7 @@ class SimulationUiTests(unittest.TestCase):
         self.player._observe_simulation_event(frame(), track())
         self.player._invalidate_ai("pause seek", preserve_alerts=True)
         self.player._show_detection_status(frame(), (replace(SIGN, cnn_class_id=12),))
-        self.assertIn("Đường ưu tiên · Chưa xác nhận",
+        self.assertIn("Đường ưu tiên · Unconfirmed",
                       self.player.detection_status_var.set.call_args.args[0])
         self.player._invalidate_ai("resume", preserve_alerts=True)
         self.player.simulation_event_type_var.set.assert_called_once_with("YIELD_SIGN")
@@ -301,9 +301,9 @@ class SimulationUiTests(unittest.TestCase):
         thread = get_ident()
         def check(text):
             self.assertEqual(get_ident(), thread)
-            self.assertIn("Biển báo: Nhường đường", text)
+            self.assertIn("Sign: Nhường đường", text)
             self.assertIn("YIELD_SIGN", text)
-            self.assertIn("Đề xuất: Chuẩn bị nhường đường", text)
+            self.assertIn("Confirmation: Confirmed", text)
             self.assertNotIn("Track ID", text)
         self.player.simulation_var.set.side_effect = check
         self.player._simulation.begin(7)
@@ -316,7 +316,7 @@ class SimulationUiTests(unittest.TestCase):
             self.player.simulation_sign_var.set.assert_called_once_with("Nhường đường")
             self.player.simulation_event_type_var.set.assert_called_once_with("YIELD_SIGN")
             self.player.simulation_action_var.set.assert_called_once_with(
-                "Chuẩn bị nhường đường"
+                "Confirmed"
             )
             self.player._set_simulation_sign_image.assert_called_once_with(13)
         finally:
@@ -342,9 +342,9 @@ class SimulationUiTests(unittest.TestCase):
         text = self.player.simulation_var.set.call_args.args[0]
         self.assertEqual(
             text,
-            "Biển báo: Nhường đường\n\n"
+            "Sign: Nhường đường\n\n"
             "Event: YIELD_SIGN\n\n"
-            "Đề xuất: Chuẩn bị nhường đường",
+            "Confirmation: Confirmed",
         )
         self.assertNotIn("Track ID", text)
         self.assertNotIn("Simulator:", text)
@@ -367,7 +367,7 @@ class SimulationUiTests(unittest.TestCase):
         self.player.simulation_sign_var.set.assert_called_once_with("Nhường đường")
         self.player.simulation_event_type_var.set.assert_called_once_with("YIELD_SIGN")
         self.player.simulation_action_var.set.assert_called_once_with(
-            "Chuẩn bị nhường đường"
+            "Confirmed"
         )
         self.player.simulation_image_label.configure.assert_called_once_with(
             image="", text="—"

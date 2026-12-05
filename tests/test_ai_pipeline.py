@@ -613,11 +613,11 @@ class BufferedFrameInferenceTests(unittest.TestCase):
         player._alerts.complete.assert_called_once_with()
         player._simulation.finish.assert_called_once_with()
         player.vehicle_simulation.live.finish.assert_called_once_with()
-        player.simulation_var.set.assert_called_once_with("Chưa có sự kiện mô phỏng")
+        player.simulation_var.set.assert_called_once_with("No simulation event")
         player.simulation_sign_var.set.assert_called_once_with("—")
         player.simulation_event_type_var.set.assert_called_once_with("—")
-        player.simulation_action_var.set.assert_called_once_with("Chưa có sự kiện")
-        player.status_var.set.assert_called_once_with("Video đã kết thúc")
+        player.simulation_action_var.set.assert_called_once_with("No event")
+        player.status_var.set.assert_called_once_with("Video ended")
 
 
 @unittest.skipUnless(os.environ.get("TRAFFIC_SIGN_REAL_MODEL_TEST") == "1", "requires local models")

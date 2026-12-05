@@ -261,6 +261,7 @@ class InferenceService:
 
         self._requests: queue.Queue[_FrameRequest] = queue.Queue(maxsize=1)
         self._results: queue.Queue[InferenceResult] = queue.Queue(maxsize=1)
+        self._exclusive_generation: int | None = None
         self._state_lock = threading.Lock()
         self._clients_lock = threading.Lock()
         self._clients: dict[str, _JsonLineWorker] = {}
@@ -358,6 +359,7 @@ class InferenceService:
     def invalidate(self, _reason: object = None) -> None:
         with self._state_lock:
             self._generation += 1
+            self._exclusive_generation = None
             if not self._status.startswith("AI Error:"):
                 self._status = "AI Ready"
             self._completion_times.clear()
@@ -377,26 +379,37 @@ class InferenceService:
     def submit(
         self, frame: np.ndarray, frame_id: int, timestamp_ms: float,
         *, copy_frame: bool = True, max_queue_age_ms: int | None = None,
-    ) -> None:
+        replace_pending: bool = True,
+    ) -> bool:
         if self._closed.is_set():
-            return
+            return False
         if frame.ndim != 3 or frame.shape[2] != 3 or frame.size == 0:
             raise ValueError("A non-empty BGR video frame is required.")
         if not math.isfinite(timestamp_ms) or timestamp_ms < 0:
             raise ValueError("Frame timestamp must be finite and non-negative.")
         with self._state_lock:
             if self._fatal_error is not None or self._closed.is_set():
-                return
+                return False
+            if self._exclusive_generation == self._generation:
+                return False
+            if not replace_pending and (
+                self._active_generation == self._generation
+                or not self._requests.empty() or not self._results.empty()
+            ):
+                return False
+            request = _FrameRequest(
+                self._generation, frame_id, timestamp_ms, time.perf_counter(),
+                frame.copy() if copy_frame else frame, max_queue_age_ms,
+            )
+            if replace_pending:
+                self._replace_latest(self._requests, request)
+            else:
+                self._requests.put_nowait(request)
+                self._exclusive_generation = self._generation
             self._diagnostics["frames_submitted"] = (
                 int(self._diagnostics["frames_submitted"]) + 1
             )
-            self._replace_latest(
-                self._requests,
-                _FrameRequest(
-                    self._generation, frame_id, timestamp_ms, time.perf_counter(),
-                    frame.copy() if copy_frame else frame, max_queue_age_ms,
-                ),
-            )
+            return True
 
     def poll_result(self) -> InferenceResult | None:
         latest: InferenceResult | None = None
@@ -407,6 +420,10 @@ class InferenceService:
                 break
             if result.session_id == self.session_id:
                 latest = result
+        if latest is not None:
+            with self._state_lock:
+                if self._exclusive_generation == latest.session_id:
+                    self._exclusive_generation = None
         return latest
 
     def close(self) -> None:
@@ -880,6 +897,7 @@ class InferenceService:
             elapsed_ms=elapsed_ms,
             detections=tuple(classified),
             stage_ms=stage_ms,
+            yolo_detection_count=len(raw_detections),
         )
 
     @staticmethod

@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
+import logging
 from pathlib import Path
 from typing import Callable, Protocol
 
 import numpy as np
 
 from .video_reader import VideoReader, VideoReaderError
+
+logger = logging.getLogger(__name__)
 
 
 class PlaybackState(Enum):
@@ -73,6 +77,8 @@ class PlaybackController:
         self._frame_count: int | None = None
         self._duration: float | None = None
         self._event_listeners: list[PlaybackEventListener] = []
+        self._decode_pool: ThreadPoolExecutor | None = None
+        self._decode: Future[np.ndarray | None] | None = None
 
     @property
     def state(self) -> PlaybackState:
@@ -154,6 +160,31 @@ class PlaybackController:
         self._frame_index += 1
         return frame
 
+    def poll_sequential_frame(self) -> tuple[bool, np.ndarray | None]:
+        """Decode one frame off the UI thread, then adopt it on the UI thread."""
+        if self._state is not PlaybackState.PLAYING or self._reader is None:
+            raise PlaybackStateError("Video can only advance while playing.")
+        if self._decode is None:
+            if self._decode_pool is None:
+                self._decode_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-decode")
+            self._decode = self._decode_pool.submit(self._reader.read)
+        if not self._decode.done():
+            return False, None
+        decode, self._decode = self._decode, None
+        frame = decode.result()
+        if frame is None:
+            self._release_reader()
+            self._state = PlaybackState.COMPLETED
+        else:
+            self._frame_index += 1
+        return True, frame
+
+    def close(self) -> None:
+        self.stop()
+        if self._decode_pool is not None:
+            self._decode_pool.shutdown(wait=False, cancel_futures=True)
+            self._decode_pool = None
+
     def pause(self) -> None:
         if self._state is not PlaybackState.PLAYING:
             raise PlaybackStateError("Only a playing video can be paused.")
@@ -165,6 +196,13 @@ class PlaybackController:
         self._state = PlaybackState.PLAYING
 
     def seek(self, frame_index: int) -> np.ndarray:
+        return self._seek(frame_index, exact=False)
+
+    def seek_exact(self, frame_index: int) -> np.ndarray:
+        """Seek to a historical frame, falling back to sequential decoding if needed."""
+        return self._seek(frame_index, exact=True)
+
+    def _seek(self, frame_index: int, *, exact: bool) -> np.ndarray:
         if self._state not in {
             PlaybackState.PLAYING,
             PlaybackState.PAUSED,
@@ -179,6 +217,8 @@ class PlaybackController:
             )
 
         previous_state = self._state
+        if self._decode is not None:
+            self._release_reader()
         opened_for_seek = self._reader is None
         if opened_for_seek:
             self._reader = self._reader_factory(self._path)
@@ -192,8 +232,26 @@ class PlaybackController:
         if self._reader is None:
             raise PlaybackStateError("There is no open video reader.")
 
+        sequential_seek = getattr(self._reader, "seek_sequential", None)
         try:
-            frame, actual_index = self._reader.seek(frame_index)
+            try:
+                frame, actual_index = self._reader.seek(frame_index)
+            except VideoReaderError:
+                if not exact or sequential_seek is None:
+                    raise
+                frame, actual_index = sequential_seek(frame_index)
+
+            if exact and actual_index != frame_index:
+                if sequential_seek is None:
+                    raise VideoReaderError(
+                        f"Decoder returned frame {actual_index} instead of {frame_index}."
+                    )
+                frame, actual_index = sequential_seek(frame_index)
+
+            if exact and actual_index != frame_index:
+                raise VideoReaderError(
+                    f"Decoder returned frame {actual_index} instead of {frame_index}."
+                )
         except VideoReaderError:
             if opened_for_seek:
                 self._release_reader()
@@ -240,8 +298,25 @@ class PlaybackController:
 
     def _release_reader(self) -> None:
         if self._reader is not None:
-            self._reader.close()
+            reader, decode = self._reader, self._decode
             self._reader = None
+            self._decode = None
+            if decode is None or decode.cancel():
+                reader.close()
+                return
+            frame_index = self._frame_index
+            path = self._path
+
+            def close_after_decode(future: Future[np.ndarray | None]) -> None:
+                try:
+                    if future.result() is not None:
+                        logger.info("Decoded frame %s from %s cancelled by playback change.", frame_index, path)
+                except Exception:
+                    logger.exception("Cancelled decode failed for frame %s.", frame_index)
+                finally:
+                    reader.close()
+
+            decode.add_done_callback(close_after_decode)
 
     def _emit_event(self, event_type: PlaybackEventType) -> None:
         if self._path is None:

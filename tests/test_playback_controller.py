@@ -1,5 +1,7 @@
 import unittest
 from pathlib import Path
+from threading import Event
+import time
 
 import numpy as np
 
@@ -84,6 +86,36 @@ class PlaybackControllerTests(unittest.TestCase):
         self.assertIs(second, self.second)
         self.assertEqual(self.controller.frame_index, 2)
 
+    def test_sequential_decode_stays_pending_across_pause(self) -> None:
+        self.addCleanup(self.controller.close)
+        self.assertIs(self.controller.start("sample.mp4"), self.first)
+        reader = self.readers[0]
+        read = reader.read
+        reading, release = Event(), Event()
+        self.addCleanup(release.set)
+
+        def delayed_read():
+            reading.set()
+            if not release.wait(2):
+                raise TimeoutError("Test decoder was not released")
+            return read()
+
+        reader.read = delayed_read
+        self.assertEqual(self.controller.poll_sequential_frame(), (False, None))
+        self.assertTrue(reading.wait(2))
+        self.controller.pause()
+        release.set()
+        self.assertEqual(self.controller.frame_index, 1)
+        self.controller.resume()
+        for expected in (self.second, self.third, None):
+            deadline = time.monotonic() + 2
+            while not (outcome := self.controller.poll_sequential_frame())[0]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.005)
+            self.assertIs(outcome[1], expected)
+        self.assertEqual(self.controller.frame_index, 3)
+        self.assertIs(self.controller.state, PlaybackState.COMPLETED)
+
     def test_end_of_video_marks_session_completed(self) -> None:
         self.controller.start("sample.mp4")
         self.controller.read_next()
@@ -98,6 +130,27 @@ class PlaybackControllerTests(unittest.TestCase):
         self.assertIs(self.controller.read_next(target_index=2), self.third)
         self.assertEqual(self.controller.frame_index - 1, 2)
         self.assertIsNone(self.controller.read_next(target_index=100))
+
+    def test_exact_seek_falls_back_to_sequential_decode_on_position_mismatch(self) -> None:
+        class InexactReader(FakeReader):
+            def seek(self, frame_index: int):
+                actual = max(0, frame_index - 1)
+                self.position = actual
+                return self.read(), actual
+
+            def seek_sequential(self, frame_index: int):
+                self.position = frame_index
+                return self.read(), frame_index
+
+        reader = InexactReader([self.first, self.second, self.third])
+        controller = PlaybackController(lambda _path: reader)
+        controller.start("sample.mp4")
+        controller.pause()
+
+        frame = controller.seek_exact(2)
+
+        self.assertIs(frame, self.third)
+        self.assertEqual(controller.frame_index, 3)
 
     def test_stop_releases_reader_and_resets_session(self) -> None:
         self.controller.start("sample.mp4")

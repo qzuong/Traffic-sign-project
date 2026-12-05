@@ -108,6 +108,22 @@ class VideoReaderTests(unittest.TestCase):
         self.assertEqual(actual_index, 2)
         self.assertTrue(capture.released)
 
+    def test_seek_sequential_decodes_and_verifies_exact_frame(self) -> None:
+        frames = [np.full((2, 2, 3), index, dtype=np.uint8) for index in range(4)]
+        capture = FakeCapture(frames=frames)
+        reader = VideoReader("sample.mp4")
+
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch("src.traffic_sign_demo.video_reader.cv2.VideoCapture", return_value=capture),
+        ):
+            reader.open()
+            frame, actual_index = reader.seek_sequential(3)
+            reader.close()
+
+        self.assertIs(frame, frames[3])
+        self.assertEqual(actual_index, 3)
+
     def test_seek_fails_if_capture_cannot_seek(self) -> None:
         capture = FakeCapture(frames=[np.zeros((2, 2, 3), dtype=np.uint8)], seek_supported=False)
         reader = VideoReader("sample.mp4")
