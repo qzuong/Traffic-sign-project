@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+.venv*/
+venv/
+.env
+.env.*
+/logs/
+/data/
+/docs/
+/report/
+/.clinerules/
+/.vscode/
+/.idea/
+*.mp4
+*.avi
+*.mp3
+# Checkpoints and media stay local until explicitly cleared for distribution.
+/models/**/*.pt
+/models/**/*.h5
+/assets/
