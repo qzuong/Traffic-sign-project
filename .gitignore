@@ -1,20 +1,53 @@
+# Python and virtual environments
 __pycache__/
 *.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv*/
 venv/
 .env
 .env.*
+
+# Local media, history and diagnostics
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.mp3
+*.sqlite
+*.sqlite3
+*.db
+*-wal
+*-shm
+/recognition-history/
+/simulation-history/
+/simulation-events/
+/ai-simulation-events/
+/video-analysis/
 /logs/
+*.log
 /data/
+/validation/
+/benchmarks/
+/benchmark-results/
+*.tmp
+*.temp
+*.bak
+*.swp
+/tmp/
+/temp/
 /docs/
 /report/
+
+# Model exports and development assets
+*.onnx
+/models/openvino/
+/models/directml/
+/models/**/*_openvino_model/
+/assets/voice_google_samples/
+
+# Editor settings
 /.clinerules/
 /.vscode/
 /.idea/
-*.mp4
-*.avi
-*.mp3
-# Checkpoints and media stay local until explicitly cleared for distribution.
-/models/**/*.pt
-/models/**/*.h5
-/assets/

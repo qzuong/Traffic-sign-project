@@ -31,13 +31,13 @@ Kiểm tra hai checkpoint đi kèm ở các đường dẫn dưới đây. Dùng
 | `models/candidates/gtsdb_yolov8n.pt` | `f1d5b008c38ea080aca89e82725fbf9080f70ea239378011df95b855f2e5797e` | Xem [hồ sơ nguồn](models/candidates/gtsdb_yolov8n.provenance.json). |
 | `models/model.h5` | `8032e2b396dc9996d9ba6ca884c538e40ee39177e05f416c38b9512f02250d70` | Checkpoint 43 lớp đi kèm bản demo. Xem [ghi chú bên thứ ba](THIRD_PARTY_NOTICES.md). |
 
-Bộ ảnh gồm `assets/traffic_signs/0.png` đến `42.png`. Bộ WAV tiếng Việt gồm `00.wav` đến `42.wav`. Vị trí của giọng dự phòng là `assets/voice_vi/`. Bộ Google ở `assets/voice_google/` được ưu tiên khi có. Ứng dụng phát WAV cục bộ.
+Bộ ảnh gồm `assets/traffic_signs/0.png` đến `42.png`. Bộ WAV tiếng Việt gồm `00.wav` đến `42.wav`. Vị trí của giọng dự phòng là `assets/voice_vi/`. Bộ Google ở `assets/voice_google/` được ưu tiên khi có. Ứng dụng phát WAV cục bộ. Từng bộ giọng có 43 tệp. SQLite lưu lần nhận diện đại diện của biển cùng mã khung, timestamp, tọa độ và độ tin cậy.
 
-- Thiếu checkpoint YOLO hoặc CNN thì worker tương ứng không thể chạy. Cả hai tab cần hai worker để nhận diện và phân loại biển báo. Mô phỏng cũng cần kết quả nhận diện để xác nhận các hành động điều khiển.
+- Thiếu checkpoint YOLO hoặc CNN thì worker tương ứng không thể chạy. Hai tab dùng chung hai worker đang chạy. Chế độ PyTorch dự phòng dùng checkpoint YOLOv8n mặc định và cùng ánh xạ CNN. Mô phỏng cũng cần kết quả nhận diện để xác nhận các hành động điều khiển.
 - Thiếu PNG thì không có ảnh biển báo tương ứng ở tab video và các cảnh mô phỏng dùng ảnh đó không thể dựng đầy đủ.
 - Thiếu cả hai bộ WAV thì không có cảnh báo bằng giọng nói. Có thể dùng bộ dự phòng khi chưa có bộ Google.
 
-## Khởi chạy
+## Khởi chạy và sử dụng
 
 ```powershell
 $env:TRAFFIC_SIGN_CNN_PYTHON = (Resolve-Path .\.venv-cnn\Scripts\python.exe).Path
@@ -98,6 +98,20 @@ Cấu hình CPU dùng OpenVINO khi có model và môi trường phù hợp, ho�
    ```
 
 Để quay lại CPU, mở phiên PowerShell mới và dùng mục **Khởi chạy**. Nếu worker DirectML báo lỗi, kiểm tra thư mục ONNX, chỉ số adapter và dùng `--debug` để xem log. Một số toán tử chạy trên CPU dù DirectML đã nạp. Tốc độ thực tế phụ thuộc codec, tải máy và GPU.
+
+## Cấu trúc repository
+
+| Đường dẫn | Nội dung |
+|---|---|
+| `src/traffic_sign_demo/` | Giao diện Tkinter, phát video, worker YOLO/CNN, SQLite, cảnh báo và xuất JSONL |
+| `src/vehicle_simulation/` | Bản đồ, camera ảo, chuyển động và phát lại mô phỏng |
+| `models/` | Hai checkpoint mặc định và ánh xạ 43 lớp CNN trong `model.py` |
+| `assets/` | 43 ảnh biển báo, 43 WAV giọng Google và 43 WAV dự phòng |
+| `scripts/export_directml_models.py` | Xuất ONNX cục bộ. OpenVINO dùng bản xuất YOLO |
+| `requirements-*.txt` | Phụ thuộc cho giao diện/CNN và từng môi trường YOLO |
+| `tests/` | Hồi quy phát video, AI, lịch sử, cảnh báo và mô phỏng |
+
+Chạy kiểm thử từ thư mục gốc bằng `& $env:TRAFFIC_SIGN_CNN_PYTHON -m unittest discover -s tests`. Kiểm thử model dự phòng trên video cục bộ được bỏ qua khi chạy mặc định.
 
 ## Hiệu năng đã đo
 
