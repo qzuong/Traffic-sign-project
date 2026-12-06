@@ -432,6 +432,29 @@ class InferenceServiceTests(unittest.TestCase):
                 response_timeout=1.0,
             )
 
+    def test_idle_worker_disconnection_stops_accepting_requests(self) -> None:
+        def worker_factory(name, _arguments, root):
+            if name == "cnn":
+                return FakeWorker(name)
+            code = 'import sys; print(\'{"type":"ready"}\', flush=True); sys.stdin.read()'
+            return _JsonLineWorker(name, [sys.executable, "-c", code], root, 3, 1)
+
+        service = InferenceService(
+            project_root=PROJECT_ROOT, worker_factory=worker_factory, preload_workers=True,
+        )
+        self.addCleanup(service.close)
+        deadline = time.monotonic() + 5
+        while service.worker_status["cnn"]["state"] != "ready" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(service.worker_status["cnn"]["state"], "ready")
+        service._clients["yolo"]._process.kill()
+        deadline = time.monotonic() + 3
+        while not service.status.startswith("AI Error:") and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIn("YOLO worker disconnected", service.status)
+        self.assertEqual(service.worker_status["yolo"]["state"], "error")
+        self.assertFalse(service.submit(np.zeros((4, 4, 3), dtype=np.uint8), 0, 0.0))
+
     def test_startup_error_is_visible_and_worker_is_marked_failed(self) -> None:
         def failing_factory(
             _kind: str, _arguments: list[str], _working_directory: Path

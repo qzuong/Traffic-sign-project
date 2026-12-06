@@ -89,6 +89,7 @@ class _JsonLineWorker:
         self.started_monotonic = time.perf_counter()
         self.ready_monotonic: float | None = None
         self.ready_message: dict[str, object] = {}
+        self._disconnected = threading.Event()
         self._messages: queue.Queue[tuple[str | None, str | None]] = queue.Queue(
             maxsize=8
         )
@@ -102,6 +103,7 @@ class _JsonLineWorker:
                 encoding="utf-8",
                 bufsize=1,
                 env=environment,
+                creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
         except OSError as exc:
             raise InferenceServiceError(
@@ -135,18 +137,17 @@ class _JsonLineWorker:
         self.ready_monotonic = time.perf_counter()
 
     def request(self, payload: dict[str, object]) -> dict[str, object]:
-        if self._process.poll() is not None:
-            raise InferenceServiceError(
-                f"Model worker exited with code {self._process.returncode}."
-            )
+        if error := self.connection_error():
+            raise error
         stdin = self._process.stdin
         if stdin is None:
             raise InferenceServiceError("Model worker input is unavailable.")
         try:
             stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
             stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            raise InferenceServiceError("Could not send a request to the model worker.") from exc
+        except (OSError, ValueError) as exc:
+            self._disconnected.set()
+            raise InferenceServiceError(f"{self.worker_name.upper()} worker disconnected while sending a request.") from exc
 
         response = self._read_message(self.response_timeout, "inference result")
         if response.get("type") == "error":
@@ -158,15 +159,25 @@ class _JsonLineWorker:
     def _read_stdout(self) -> None:
         stdout = self._process.stdout
         if stdout is None:
+            self._disconnected.set()
             self._enqueue_message((None, "stdout is unavailable"))
             return
         try:
             for line in stdout:
                 self._enqueue_message((line, None))
         except (OSError, ValueError) as exc:
+            self._disconnected.set()
             self._enqueue_message((None, f"stdout read failed: {exc}"))
         else:
+            self._disconnected.set()
             self._enqueue_message((None, "closed stdout"))
+
+    def connection_error(self) -> InferenceServiceError | None:
+        code = self._process.poll()
+        if code is not None or self._disconnected.is_set():
+            status = f"exit code {code}" if code is not None else "pipe closed"
+            return InferenceServiceError(f"{self.worker_name.upper()} worker disconnected ({status}).")
+        return None
 
     def _enqueue_message(self, message: tuple[str | None, str | None]) -> None:
         while True:
@@ -690,6 +701,11 @@ class InferenceService:
                 self._worker_status[worker_name]["pid"],
                 startup_seconds,
             )
+            if timings := ready_message.get("startup_seconds"):
+                logger.info(
+                    "%s worker startup stages (seconds): %s; launch and READY transport: %.3f",
+                    worker_name.upper(), timings, max(0, startup_seconds - sum(timings.values())),
+                )
             logger.debug(
                 "%s worker interpreter: %s",
                 worker_name.upper(),
@@ -709,6 +725,12 @@ class InferenceService:
                 try:
                     request = self._requests.get(timeout=0.1)
                 except queue.Empty:
+                    with self._clients_lock:
+                        clients = tuple(self._clients.items())
+                    for name, client in clients:
+                        if isinstance(client, _JsonLineWorker) and (error := client.connection_error()):
+                            self._set_worker_error(name, str(error))
+                            raise error
                     continue
                 with self._state_lock:
                     if request.generation != self._generation:
@@ -744,9 +766,11 @@ class InferenceService:
             with self._state_lock:
                 self._active_generation = None
                 self._fatal_error = str(exc)
+                self._exclusive_generation = None
                 if not self._status.startswith("AI Error:"):
                     self._status = f"AI Error: {exc}"
                 self._drain(self._requests)
+                self._drain(self._results)
             logger.exception("AI inference failed.")
 
     def _infer(self, request: _FrameRequest) -> InferenceResult | None:

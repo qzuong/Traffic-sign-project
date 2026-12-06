@@ -223,11 +223,13 @@ class PlaybackController:
     def seek(self, frame_index: int) -> np.ndarray:
         return self._seek(frame_index, exact=False)
 
-    def seek_exact(self, frame_index: int) -> np.ndarray:
+    def seek_exact(self, frame_index: int, *, cancelled: Callable[[], bool] | None = None) -> np.ndarray:
         """Seek to a historical frame, falling back to sequential decoding if needed."""
-        return self._seek(frame_index, exact=True)
+        return self._seek(frame_index, exact=True, cancelled=cancelled)
 
-    def _seek(self, frame_index: int, *, exact: bool) -> np.ndarray:
+    def _seek(
+        self, frame_index: int, *, exact: bool, cancelled: Callable[[], bool] | None = None,
+    ) -> np.ndarray:
         if self._state not in {
             PlaybackState.PLAYING,
             PlaybackState.PAUSED,
@@ -258,20 +260,21 @@ class PlaybackController:
             raise PlaybackStateError("There is no open video reader.")
 
         sequential_seek = getattr(self._reader, "seek_sequential", None)
+        options = {"cancelled": cancelled} if cancelled is not None else {}
         try:
             try:
                 frame, actual_index = self._reader.seek(frame_index)
             except VideoReaderError:
                 if not exact or sequential_seek is None:
                     raise
-                frame, actual_index = sequential_seek(frame_index)
+                frame, actual_index = sequential_seek(frame_index, **options)
 
             if exact and actual_index != frame_index:
                 if sequential_seek is None:
                     raise VideoReaderError(
                         f"Decoder returned frame {actual_index} instead of {frame_index}."
                     )
-                frame, actual_index = sequential_seek(frame_index)
+                frame, actual_index = sequential_seek(frame_index, **options)
 
             if exact and actual_index != frame_index:
                 raise VideoReaderError(
@@ -287,6 +290,18 @@ class PlaybackController:
             self._state = PlaybackState.PAUSED
         self._emit_event(PlaybackEventType.SEEK)
         return frame
+
+    def adopt_history_position(self, source: PlaybackController) -> None:
+        """Take ownership of a paused decoder positioned by a background review."""
+        if source.state is not PlaybackState.PAUSED or source._reader is None:
+            raise PlaybackStateError("The history decoder is not positioned on a frame.")
+        self._release_reader()
+        self._reader, source._reader = source._reader, None
+        self._path = source.path
+        self._update_metadata(self._reader)
+        self._frame_index = source.frame_index
+        self._state = PlaybackState.PAUSED
+        self._emit_event(PlaybackEventType.SEEK)
 
     def stop(self) -> None:
         had_session = self._path is not None and self._state is not PlaybackState.STOPPED

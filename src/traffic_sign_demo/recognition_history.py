@@ -10,6 +10,8 @@ import json
 import math
 import os
 from pathlib import Path
+from threading import Event
+from concurrent.futures import CancelledError
 import sqlite3
 import time
 from uuid import uuid4
@@ -55,12 +57,14 @@ class RecognitionHistoryEntry:
     thumbnail: bytes | None = None
 
 
-def video_fingerprint(path: str | Path) -> str:
+def video_fingerprint(path: str | Path, *, cancel: Event | None = None) -> str:
     """Compute a content SHA-256 so moved or replaced files can be distinguished."""
     video_path = Path(path)
     digest = hashlib.sha256()
     with video_path.open("rb") as stream:
         while block := stream.read(_FINGERPRINT_BLOCK_BYTES):
+            if cancel is not None and cancel.is_set():
+                raise CancelledError
             digest.update(block)
     return digest.hexdigest()
 

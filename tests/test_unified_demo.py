@@ -91,6 +91,7 @@ class UnifiedDemoTests(unittest.TestCase):
         player = object.__new__(DesktopVideoPlayer)
         player.inference = Mock(session_id=12)
         player._simulation = Mock()
+        player._refresh_controls = Mock()
         player._schedule_ai_poll = Mock()
         player.activate_mode()
         player._simulation.rebind.assert_called_once_with(12)

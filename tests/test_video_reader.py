@@ -137,6 +137,19 @@ class VideoReaderTests(unittest.TestCase):
                 reader.seek(0)
             reader.close()
 
+    def test_sequential_seek_checks_cancellation_between_reads(self) -> None:
+        capture = FakeCapture(frames=[np.zeros((2, 2, 3), dtype=np.uint8)] * 5)
+        reader = VideoReader("sample.mp4")
+        with (
+            patch.object(Path, "is_file", return_value=True),
+            patch("src.traffic_sign_demo.video_reader.cv2.VideoCapture", return_value=capture),
+        ):
+            reader.open()
+            self.addCleanup(reader.close)
+            with self.assertRaisesRegex(VideoReaderError, "cancelled"):
+                reader.seek_sequential(4, cancelled=lambda: capture.position >= 1)
+        self.assertEqual(capture.position, 1)
+
     def test_missing_frame_count_disables_seeking(self) -> None:
         capture = FakeCapture(
             frames=[np.zeros((2, 2, 3), dtype=np.uint8)],

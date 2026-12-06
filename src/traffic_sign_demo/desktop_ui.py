@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections import Counter, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from threading import Event
 from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
@@ -139,12 +140,16 @@ class DesktopVideoPlayer:
         self._history_store = RecognitionHistoryStore(history_directory)
         self._history_tracker = RecognitionHistoryTracker()
         self._history_session_id: str | None = None
-        self._history_review_session_id: str | None = None
         self._history_sessions: tuple[RecognitionHistorySession, ...] = ()
         self._history_entries: tuple[RecognitionHistoryEntry, ...] = ()
         self._history_frames: dict[int, DisplayFrame] = {}
         self._history_reviewing = False
         self._history_overlay = False
+        self._history_seek_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="history-seek")
+        self._history_seek: tuple[RecognitionHistoryEntry, Future[tuple[PlaybackController, np.ndarray] | None], Event] | None = None
+        self._history_seek_next: tuple[RecognitionHistoryEntry, str | None] | None = None
+        self._history_seek_after: str | None = None
+        self._history_seek_revision = 0
         self._history_review_snapshot: DisplayFrame | None = None
         self._history_selected_index: int | None = None
         self._history_recorded_frame_ids: set[int] = set()
@@ -445,6 +450,7 @@ class DesktopVideoPlayer:
             controls,
             text="Open Video",
             command=self.open_video,
+            state=tk.DISABLED,
             style="Primary.TButton",
             width=button_width,
         )
@@ -483,6 +489,10 @@ class DesktopVideoPlayer:
         )
         if debug_seek:
             self.status_label.grid(row=3, column=0, sticky="ew")
+        self.ai_readiness_var = tk.StringVar(value="")
+        ttk.Label(
+            video_column, textvariable=self.ai_readiness_var, style="Status.TLabel", wraplength=540,
+        ).grid(row=7, column=0, sticky="ew")
         self.full_analysis_var = tk.BooleanVar(value=False)
         self.mode_button = ttk.Checkbutton(video_column, text="Full Analysis", variable=self.full_analysis_var)
         self.mode_button.grid(row=5, column=0, sticky="w")
@@ -711,6 +721,7 @@ class DesktopVideoPlayer:
     def _select_history_session(self, _event: tk.Event | None = None) -> None:
         index = self.history_session_picker.current()
         if 0 <= index < len(self._history_sessions):
+            self._cancel_history_seek()
             self._show_history_entries(self._history_sessions[index].session_id)
 
     def _show_history_entries(self, session_id: str) -> None:
@@ -780,94 +791,11 @@ class DesktopVideoPlayer:
             )
             return
         self._history_session_id = session.session_id
-        self._history_review_session_id = None
         self._history_reviewing = False
         self._history_recorded_frame_ids.clear()
         self._history_frames.clear()
         self._history_tracker.reset()
         self._refresh_history_sessions()
-
-    def _open_history_session(self, session_id: str) -> bool:
-        try:
-            session = self._history_store.get_session(session_id)
-        except sqlite3.Error:
-            logger.exception("Could not load recognition history session %s.", session_id)
-            self.history_status_var.set("Could not load recognition history")
-            return False
-        if session is None:
-            self.history_status_var.set("Recognition history session is unavailable")
-            return False
-
-        video_path = Path(session.video_path)
-        try:
-            matches = video_path.is_file() and video_fingerprint(video_path) == session.fingerprint
-        except OSError:
-            matches = False
-        if not matches:
-            selected = filedialog.askopenfilename(
-                title="Locate the original video for this history session",
-                filetypes=(("Supported videos", "*.mp4 *.avi"),),
-            )
-            if not selected:
-                return False
-            video_path = Path(selected)
-            try:
-                if video_fingerprint(video_path) != session.fingerprint:
-                    messagebox.showerror(
-                        "Video identity mismatch",
-                        "The selected file does not match the video used for this history session.",
-                        parent=self.root,
-                    )
-                    return False
-                self._history_store.relink_session(session_id, video_path)
-            except (OSError, sqlite3.Error, ValueError) as exc:
-                logger.exception("Could not relink recognition history session %s.", session_id)
-                messagebox.showerror("Recognition History", str(exc), parent=self.root)
-                return False
-
-        self._history_reviewing = True
-        self._history_session_id = None
-        self._history_review_session_id = session_id
-        self._history_tracker.reset()
-        self._history_frames.clear()
-        self._cancel_scheduled_frame()
-        self._alerts.suspend()
-        self._finish_full_segment("history_review")
-        if self._realtime:
-            self._invalidate_ai("history review")
-        self._full_mode = False
-        current_path = self.controller.path
-        same_loaded_video = (
-            current_path is not None
-            and current_path.resolve() == video_path.resolve()
-            and self.controller.state in {PlaybackState.PLAYING, PlaybackState.PAUSED}
-        )
-        try:
-            if same_loaded_video:
-                if self.controller.state is PlaybackState.PLAYING:
-                    self.controller.pause()
-                frame = self._current_display_frame
-                frame_index = self._displayed_frame_id
-                timestamp_ms = self._displayed_timestamp_ms
-            else:
-                frame = self.controller.start(video_path)
-                self.controller.pause()
-                frame_index = 0
-                timestamp_ms = 0.0
-        except (PlaybackStateError, VideoReaderError) as exc:
-            logger.exception("Could not open video for history session %s.", session_id)
-            messagebox.showerror("Cannot open history video", str(exc), parent=self.root)
-            return False
-
-        if frame is None or frame_index is None or timestamp_ms is None:
-            self.history_status_var.set("Open a history item to display its video frame")
-        else:
-            self._source_eof = False
-            self._render_history_frame(
-                frame, frame_index, timestamp_ms, None
-            )
-        self._refresh_controls()
-        return True
 
     def _select_history_entry(self, _event: tk.Event | None = None) -> None:
         selected = self.history_tree.selection()
@@ -885,40 +813,126 @@ class DesktopVideoPlayer:
         if not 0 <= index < len(self._history_entries):
             return
         entry = self._history_entries[index]
-        if self._history_review_session_id != entry.session_id:
-            if not self._open_history_session(entry.session_id):
-                return
-
+        self._history_seek_revision += 1
         self._cancel_scheduled_frame()
         if self.controller.state is PlaybackState.PLAYING:
             self.controller.pause()
         self._alerts.suspend()
+        self._finish_full_segment("history_review")
+        self._full_mode = False
+        self._history_reviewing = True
+        self._history_session_id = None
+        self._history_review_snapshot = None
+        self._history_selected_index = None
+        self._invalidate_ai("history review")
+        self._clear_frame()
+        self.video_label.configure(text="Loading saved frame...")
+        self.history_status_var.set("Loading saved frame...")
+        self._refresh_controls()
+        self._queue_history_seek(entry)
+
+    def _queue_history_seek(self, entry: RecognitionHistoryEntry, replacement: str | None = None) -> None:
+        if self._history_seek is not None:
+            self._history_seek[2].set()
+            self._history_seek_next = (entry, replacement)
+            return
+        cancel = Event()
+        job = self._history_seek_pool.submit(self._decode_history_frame, entry, replacement, cancel)
+        self._history_seek = entry, job, cancel
+        self._history_seek_after = self.root.after(15, self._poll_history_seek)
+
+    def _decode_history_frame(
+        self, entry: RecognitionHistoryEntry, replacement: str | None, cancel: Event,
+    ) -> tuple[PlaybackController, np.ndarray] | None:
+        session = self._history_store.get_session(entry.session_id)
+        if session is None:
+            raise VideoReaderError("Recognition history session is unavailable.")
+        path = Path(replacement or session.video_path)
+        if not path.is_file() or video_fingerprint(path, cancel=cancel) != session.fingerprint:
+            if replacement is None:
+                return None
+            raise VideoReaderError("The selected file does not match this history session.")
+        if cancel.is_set():
+            raise CancelledError
+        decoder = PlaybackController()
         try:
-            frame = self.controller.seek_exact(entry.representative_frame_index)
-        except (PlaybackStateError, VideoReaderError) as exc:
-            logger.exception(
-                "Could not decode historical frame %s for entry %s.",
-                entry.representative_frame_index,
-                entry.entry_id,
-            )
-            messagebox.showerror("Historical frame unavailable", str(exc), parent=self.root)
+            decoder.start(path)
+            decoder.pause()
+            frame = decoder.seek_exact(entry.representative_frame_index, cancelled=cancel.is_set)
+            if cancel.is_set():
+                raise CancelledError
+            if replacement is not None:
+                self._history_store.relink_session(entry.session_id, path)
+            return decoder, frame
+        except BaseException:
+            decoder.close()
+            raise
+
+    def _poll_history_seek(self) -> None:
+        self._history_seek_after = None
+        entry, job, cancel = self._history_seek
+        if not job.done():
+            self._history_seek_after = self.root.after(15, self._poll_history_seek)
             return
-        actual_index = self.controller.frame_index - 1
-        if actual_index != entry.representative_frame_index:
-            messagebox.showerror(
-                "Historical frame mismatch",
-                f"Requested frame {entry.representative_frame_index}, decoded frame {actual_index}.",
-                parent=self.root,
-            )
+        self._history_seek = None
+        if cancel.is_set():
+            self._discard_history_seek(job)
+            if self._history_seek_next is not None:
+                next_entry, replacement = self._history_seek_next
+                self._history_seek_next = None
+                self._queue_history_seek(next_entry, replacement)
             return
+        try:
+            decoded = job.result()
+        except (OSError, sqlite3.Error, PlaybackStateError, VideoReaderError) as exc:
+            logger.exception("Could not open historical frame %s.", entry.representative_frame_index)
+            self.history_status_var.set(str(exc))
+            self._set_status("Historical frame unavailable.")
+            return
+        if decoded is None:
+            revision = self._history_seek_revision
+            selected = filedialog.askopenfilename(
+                title="Locate the original video for this history session",
+                filetypes=(("Supported videos", "*.mp4 *.avi"),),
+            )
+            if revision != self._history_seek_revision:
+                return
+            if selected:
+                self._queue_history_seek(entry, selected)
+            elif not selected:
+                self.history_status_var.set("The original video is unavailable.")
+                self._refresh_controls()
+            return
+        decoder, frame = decoded
+        try:
+            index = next((i for i, item in enumerate(self._history_entries) if item == entry), None)
+            if index is None:
+                return
+            self.controller.adopt_history_position(decoder)
+        finally:
+            decoder.close()
         self._history_selected_index = index
         self._history_overlay = True
+        self._render_history_frame(frame, entry.representative_frame_index, entry.timestamp_ms, entry)
         self.history_overlay_button.configure(text="Original View")
-        self._render_history_frame(
-            frame, actual_index, entry.timestamp_ms, entry
-        )
-        self._update_position()
-        self._set_status(f"Reviewing saved recognition at frame {actual_index}.")
+        self.history_status_var.set("")
+        self._set_status(f"Reviewing saved recognition at frame {entry.representative_frame_index}.")
+
+    @staticmethod
+    def _discard_history_seek(job: Future[tuple[PlaybackController, np.ndarray] | None]) -> None:
+        try:
+            result = job.result()
+        except (CancelledError, OSError, sqlite3.Error, PlaybackStateError, VideoReaderError):
+            return
+        if result is not None:
+            result[0].close()
+
+    def _cancel_history_seek(self) -> None:
+        self._history_seek_revision = getattr(self, "_history_seek_revision", 0) + 1
+        pending = getattr(self, "_history_seek", None)
+        if pending is not None:
+            pending[2].set()
+            self._history_seek_next = None
 
     def _render_history_frame(
         self,
@@ -970,6 +984,8 @@ class DesktopVideoPlayer:
         )
 
     def open_video(self) -> None:
+        if not self._refresh_ai_readiness():
+            return
         selected = filedialog.askopenfilename(
             title="Select a video",
             filetypes=(
@@ -978,9 +994,10 @@ class DesktopVideoPlayer:
                 ("AVI video", "*.avi"),
             ),
         )
-        if not selected:
+        if not selected or not self._refresh_ai_readiness():
             return
 
+        self._cancel_history_seek()
         logger.info("Loading video %s.", Path(selected).name)
         self._history_reviewing = False
         self._cancel_scheduled_frame()
@@ -1051,6 +1068,9 @@ class DesktopVideoPlayer:
         self._refresh_controls()
 
     def resume_video(self) -> None:
+        if not self._refresh_ai_readiness():
+            return
+        self._cancel_history_seek()
         reviewing = self._history_reviewing
         self.controller.resume()
         if reviewing and self.controller.path is not None:
@@ -1102,6 +1122,9 @@ class DesktopVideoPlayer:
         self._schedule_next_frame()
 
     def replay_video(self) -> None:
+        if not self._refresh_ai_readiness():
+            return
+        self._cancel_history_seek()
         self._cancel_scheduled_frame()
         self._history_reviewing = False
         try:
@@ -1134,6 +1157,9 @@ class DesktopVideoPlayer:
         self._seek_to_frame(requested_index)
 
     def _seek_to_frame(self, requested_index: int) -> None:
+        if not self._refresh_ai_readiness():
+            return
+        self._cancel_history_seek()
         previous_state = self.controller.state
         if previous_state is PlaybackState.PLAYING:
             self._cancel_scheduled_frame()
@@ -1201,6 +1227,7 @@ class DesktopVideoPlayer:
         self._refresh_controls()
 
     def stop_video(self) -> None:
+        self._cancel_history_seek()
         self._cancel_scheduled_frame()
         self.controller.stop()
         self._history_reviewing = False
@@ -1215,6 +1242,7 @@ class DesktopVideoPlayer:
             self._ai_poll_after_id = None
 
     def suspend_mode(self) -> None:
+        self._cancel_history_seek()
         if self.controller.state is PlaybackState.PLAYING or (
             self._source_eof and self._frame_buffer
         ):
@@ -1248,12 +1276,19 @@ class DesktopVideoPlayer:
 
     def activate_mode(self) -> None:
         self._simulation.rebind(self.inference.session_id)
+        self._refresh_controls()
         self._schedule_ai_poll()
 
     def dispose(self) -> None:
         if self._disposed:
             return
         self._disposed = True
+        self._cancel_history_seek()
+        if self._history_seek_after is not None:
+            self.root.after_cancel(self._history_seek_after)
+        if self._history_seek is not None:
+            self._history_seek[1].add_done_callback(self._discard_history_seek)
+        self._history_seek_pool.shutdown(wait=False, cancel_futures=True)
         self._cancel_scheduled_frame()
         self._cancel_ai_poll()
         self.controller.close()
@@ -1346,7 +1381,10 @@ class DesktopVideoPlayer:
 
     def _start_realtime_clock(self) -> None:
         self._rt_wall = time.perf_counter()
-        self._rt_media_ms = self._displayed_timestamp_ms or 0.0
+        timestamp = self._displayed_timestamp_ms
+        if timestamp is None:
+            timestamp = max(0, self.controller.frame_index - 1) * self._frame_interval * 1000
+        self._rt_media_ms = timestamp
         self._next_frame_time = self._rt_wall
 
     def _realtime_snapshot(self, image: np.ndarray, frame_id: int) -> DisplayFrame:
@@ -2266,6 +2304,7 @@ class DesktopVideoPlayer:
 
     def _poll_ai_results(self) -> None:
         self._ai_poll_after_id = None
+        self._refresh_ai_readiness()
         if self._full_mode:
             self._poll_full_analysis()
             self._schedule_ai_poll()
@@ -2312,6 +2351,7 @@ class DesktopVideoPlayer:
                 if self._source_eof:
                     self._finish_realtime("eof")
             self._set_status("AI Error")
+            self.status_label.grid(row=3, column=0, sticky="ew")
             self._reported_ai_error = True
         elif not self.inference.status.startswith("AI Error:"):
             self._reported_ai_error = False
@@ -2532,11 +2572,32 @@ class DesktopVideoPlayer:
         if self._realtime and self._rt_counts:
             logger.debug("Real-time playback progress: %s", dict(self._rt_counts))
 
+    def _ai_readiness(self) -> tuple[bool, str]:
+        workers = self.inference.worker_status
+        status = self.inference.status
+        for name in ("yolo", "cnn"):
+            worker = workers.get(name, {})
+            if worker.get("state") == "error":
+                return False, f"{name.upper()} unavailable: {worker.get('error') or status}"
+        if status.startswith("AI Error:"):
+            return False, status
+        if all(workers.get(name, {}).get("state") == "ready" for name in ("yolo", "cnn")):
+            return True, "AI models ready"
+        return False, "Loading AI models..."
+
+    def _refresh_ai_readiness(self) -> bool:
+        ready, message = self._ai_readiness()
+        if self.ai_readiness_var.get() != message:
+            self._refresh_controls()
+        return ready
+
     def _refresh_controls(self) -> None:
+        ready, message = self._ai_readiness()
+        self.ai_readiness_var.set(message)
         state = self.controller.state
         has_video = self.controller.path is not None
         can_seek = (
-            has_video
+            ready and has_video
             and self.controller.frame_count is not None
             and state
             in {
@@ -2546,11 +2607,12 @@ class DesktopVideoPlayer:
             }
         )
 
+        self.open_button.configure(state=tk.NORMAL if ready else tk.DISABLED)
         self.pause_button.configure(
             state=tk.NORMAL if state is PlaybackState.PLAYING else tk.DISABLED
         )
         self.resume_button.configure(
-            state=tk.NORMAL if state is PlaybackState.PAUSED else tk.DISABLED
+            state=tk.NORMAL if ready and state is PlaybackState.PAUSED else tk.DISABLED
         )
         self.stop_button.configure(
             state=tk.NORMAL
@@ -2558,7 +2620,7 @@ class DesktopVideoPlayer:
             else tk.DISABLED
         )
         self.replay_button.configure(
-            state=tk.NORMAL if has_video else tk.DISABLED
+            state=tk.NORMAL if ready and has_video else tk.DISABLED
         )
         if hasattr(self, "mode_button"):
             self.mode_button.configure(

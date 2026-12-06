@@ -96,7 +96,7 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         controller.path = None
         controller.frame_count = None
         inference = Mock(status="AI Ready")
-        inference.worker_status = {"yolo": {}, "cnn": {}}
+        inference.worker_status = {"yolo": {"state": "starting"}, "cnn": {"state": "not started"}}
         history_store = Mock()
         history_store.list_sessions.return_value = ()
         style = Mock()
@@ -138,6 +138,20 @@ class DesktopVideoPlayerTests(unittest.TestCase):
             self.assertIsNone(embedded.vehicle_simulation)
             embedded.events_panel.grid.assert_not_called()
             embedded.status_label.grid.assert_not_called()
+            embedded.open_button.configure.assert_called_with(state="disabled")
+            self.assertEqual(embedded.ai_readiness_var.get(), "Loading AI models...")
+            inference.worker_status = {"yolo": {"state": "ready"}, "cnn": {"state": "starting"}}
+            self.assertFalse(embedded._refresh_ai_readiness())
+            embedded.open_button.configure.assert_called_with(state="disabled")
+            inference.worker_status["cnn"]["state"] = "ready"
+            self.assertTrue(embedded._refresh_ai_readiness())
+            embedded.open_button.configure.assert_called_with(state="normal")
+            self.assertEqual(embedded.ai_readiness_var.get(), "AI models ready")
+            inference.worker_status["yolo"].update(state="error", error="Worker disconnected")
+            self.assertFalse(embedded._refresh_ai_readiness())
+            embedded.open_button.configure.assert_called_with(state="disabled")
+            self.assertIn("Worker disconnected", embedded.ai_readiness_var.get())
+            inference.worker_status["yolo"]["state"] = "ready"
             self.assertEqual(embedded.current_empty.options["text"], "No traffic signs detected")
             self.assertEqual(embedded.history_overlay_button.options["text"], "Detection Overlay")
             self.assertEqual(embedded.history_panel.grid.call_args.kwargs["row"], 1)
@@ -344,6 +358,7 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         player._refresh_controls = Mock()
         player._schedule_next_frame = Mock()
         player.status_var = Mock()
+        player.ai_readiness_var = Mock()
         player.full_analysis_var = Mock()
         player.full_analysis_var.get.return_value = False
         player.analysis_progress = Mock()
@@ -356,6 +371,26 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         self.assertEqual((snapshot.session_id, snapshot.frame_id, snapshot.timestamp_ms), (7, 0, 0))
         player.inference.submit.assert_called_once_with(frame, 0, 0, copy_frame=False)
         player._schedule_next_frame.assert_called_once_with()
+
+    def test_open_video_rechecks_readiness_after_the_file_dialog(self) -> None:
+        player = object.__new__(DesktopVideoPlayer)
+        player.controller = Mock()
+        player.inference = Mock(status="AI Ready")
+        player.ai_readiness_var = Mock()
+        player._refresh_controls = Mock()
+        player.inference.worker_status = {"yolo": {"state": "ready"}, "cnn": {"state": "starting"}}
+
+        def disconnect(**_):
+            player.inference.worker_status["yolo"].update(state="error", error="Disconnected")
+            return "demo.mp4"
+
+        with patch("src.traffic_sign_demo.desktop_ui.filedialog.askopenfilename", side_effect=disconnect) as choose:
+            player.open_video()
+            choose.assert_not_called()
+            player.inference.worker_status["cnn"]["state"] = "ready"
+            player.open_video()
+            choose.assert_called_once()
+        player.controller.start.assert_not_called()
 
     def test_format_time_rounds_to_nearest_second(self) -> None:
         self.assertEqual(DesktopVideoPlayer._format_time(12.4), "00:12")
@@ -378,28 +413,45 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         )
         player = object.__new__(DesktopVideoPlayer)
         player._history_entries = (entry,)
-        player._history_review_session_id = "session"
-        player._history_reviewing = True
-        player._history_overlay = False
-        player._history_selected_index = None
-        player.controller = Mock(state=PlaybackState.PAUSED, frame_index=12)
-        player.controller.seek_exact.return_value = np.zeros((60, 80, 3), dtype=np.uint8)
-        player._cancel_scheduled_frame = Mock()
-        player._alerts = Mock()
+        from concurrent.futures import Future
+        from threading import Event
+
+        player.controller = Mock()
+        decoder = Mock()
+        frame = np.zeros((60, 80, 3), dtype=np.uint8)
+        job = Future()
+        job.set_result((decoder, frame))
+        player._history_seek = entry, job, Event()
         player.history_overlay_button = Mock()
+        player.history_status_var = Mock()
         player._render_history_frame = Mock()
-        player._update_position = Mock()
         player._set_status = Mock()
         player.inference = Mock()
 
-        player._review_history_entry(0)
+        player._poll_history_seek()
 
-        player.controller.seek_exact.assert_called_once_with(11)
-        player._render_history_frame.assert_called_once_with(
-            player.controller.seek_exact.return_value, 11, 366.0, entry
-        )
+        player.controller.adopt_history_position.assert_called_once_with(decoder)
+        player._render_history_frame.assert_called_once_with(frame, 11, 366.0, entry)
         player.inference.submit.assert_not_called()
-        player.inference.invalidate.assert_not_called()
+
+    def test_cancelled_history_decode_releases_reader_without_presenting_frame(self) -> None:
+        from concurrent.futures import Future
+        from threading import Event
+
+        player = object.__new__(DesktopVideoPlayer)
+        decoder = Mock()
+        job = Future()
+        job.set_result((decoder, np.zeros((2, 2, 3))))
+        player._history_seek = Mock(), job, Event()
+        player._history_seek_next = None
+        player._render_history_frame = Mock()
+
+        player._cancel_history_seek()
+        player._poll_history_seek()
+
+        self.assertIsNone(player._history_seek)
+        decoder.close.assert_called_once_with()
+        player._render_history_frame.assert_not_called()
 
     def test_inference_result_persists_all_signs_before_temporal_confirmation(self) -> None:
         with TemporaryDirectory() as folder:
@@ -520,6 +572,7 @@ class DesktopVideoPlayerTests(unittest.TestCase):
         player = object.__new__(DesktopVideoPlayer)
         frame = np.zeros((4, 4, 3), dtype=np.uint8)
         player._workers_finished_loading = Mock(side_effect=[False, False, True])
+        player._refresh_ai_readiness = Mock()
         player.controller = Mock(state=PlaybackState.PLAYING, fps=30.0)
         player.inference = Mock(session_id=7)
         player.inference.status = "AI Ready"

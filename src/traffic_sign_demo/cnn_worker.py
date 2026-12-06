@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from time import perf_counter
+
+_ENTRY = perf_counter()
+
 import argparse
 import base64
 import contextlib
@@ -40,11 +44,15 @@ def main() -> None:
                 return session.run(None, {"crops": batch})[0]
         else:
             with contextlib.redirect_stdout(sys.stderr):
+                import_started = perf_counter()
                 import tensorflow as tf
+                import_finished = perf_counter()
 
                 tf.config.threading.set_intra_op_parallelism_threads(2)
                 tf.config.threading.set_inter_op_parallelism_threads(1)
+                load_started = perf_counter()
                 model = tf.keras.models.load_model(args.model, compile=False)
+                load_finished = perf_counter()
             input_shape, output_shape = model.input_shape, model.output_shape
 
             @tf.function(input_signature=[tf.TensorSpec((None, 30, 30, 3), tf.float32)])
@@ -73,6 +81,12 @@ def main() -> None:
             "input_shape": list(input_shape),
             "output_shape": list(output_shape),
             "backend": "directml" if args.onnx else "tensorflow",
+            "startup_seconds": {} if args.onnx else {
+                "pre_tensorflow": import_started - _ENTRY,
+                "tf_import": import_finished - import_started,
+                "load": load_finished - load_started,
+                "init": load_started - import_finished + perf_counter() - load_finished,
+            },
         }
     )
 

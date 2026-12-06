@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -127,12 +128,14 @@ class VideoReader:
 
             actual_index = round(position) - 1
             if actual_index >= self._frame_count:
-                actual_index = self._frame_count - 1
+                raise VideoReaderError("Decoder reported a position past the final frame.")
             return frame, actual_index
         except cv2.error as exc:
             raise VideoReaderError(f"Could not seek in video file: {self.path}") from exc
 
-    def seek_sequential(self, frame_index: int) -> tuple[np.ndarray, int]:
+    def seek_sequential(
+        self, frame_index: int, *, cancelled: Callable[[], bool] | None = None
+    ) -> tuple[np.ndarray, int]:
         """Decode from frame zero when indexed seeking cannot verify the requested frame."""
         if self._capture is None:
             raise VideoReaderError("Video is not open.")
@@ -148,6 +151,8 @@ class VideoReader:
                 raise VideoReaderError("Could not rewind video for exact frame decoding.")
             frame = None
             for _ in range(frame_index + 1):
+                if cancelled is not None and cancelled():
+                    raise VideoReaderError("Exact frame decoding cancelled.")
                 success, frame = self._capture.read()
                 if not success or frame is None or frame.size == 0:
                     raise VideoReaderError(
